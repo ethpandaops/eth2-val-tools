@@ -59,18 +59,12 @@ jobs:
     runs-on: ubuntu-latest
     # The fatbin embedded in the binary is committed so `go install` works
     # without the CUDA toolkit. It must be reproducible from the kernel
-    # sources with this exact toolkit image (see `make kernels-docker`).
-    container: nvidia/cuda:12.8.1-devel-ubuntu22.04
+    # sources in the pinned container (internal/gpu/kernel/Dockerfile).
     steps:
-    # git before the checkout, so it is a clone and not an archive download
-    - name: Install make and git
-      run: apt-get update && apt-get install -y --no-install-recommends make gzip git ca-certificates
-
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Rebuild the kernel and compare with the committed fatbin
       run: |
-        git config --global --add safe.directory "$GITHUB_WORKSPACE"
         make kernels-check || { echo "::error::The committed fatbin differs from a fresh build. Run 'make kernels-docker' and commit the result."; exit 1; }
 
   check_opencl:

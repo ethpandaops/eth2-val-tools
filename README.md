@@ -523,16 +523,17 @@ The kernel of CUDA and OpenCL is one source, in `internal/gpu/kernel`:
 | `vrf.cl` | OpenCL entry points |
 | `fatbin/vrf.fatbin.gz` | The compiled CUDA kernel, committed and embedded in the binary |
 | `fatbin/SOURCE.sha256` | The hash of the sources the fatbin was built from |
+| `Makefile`, `Dockerfile` | The CUDA build and the pinned toolchain it runs in |
 | `hostkernel/` | Test package that compiles the kernel with the host C compiler (cgo) and runs it on the CPU |
 
 The CUDA kernel is committed in compiled form, so that `go build` and `go install` give a CUDA-capable binary and nobody needs `nvcc` to build or test the tool. After a change to `platform.h`, `vrf.h` or `vrf.cu`:
 
 ```shell
-make kernels-docker   # rebuilds fatbin/ in the pinned nvidia/cuda:12.8.1-devel-ubuntu22.04 container
+make kernels-docker   # rebuilds fatbin/ in the pinned container, needs docker only
 git add internal/gpu/kernel/fatbin
 ```
 
-The build is reproducible. `make kernels-check` rebuilds the kernel and compares it with the committed files: it needs the `nvcc` of that container and runs in CI. A Go test in `internal/gpu/kernel` fails when the sources and `fatbin/SOURCE.sha256` disagree, so a kernel change without a rebuild does not pass `make test`. `make kernels` builds with a local `nvcc`, which is fine for experiments but gives a different fatbin with any other toolkit version: do not commit it.
+The build is reproducible. The toolchain is `internal/gpu/kernel/Dockerfile`: a CUDA 12.8 base image pinned by digest plus `nvcc` pinned by package version, about 45 seconds to build the first time. `make kernels-check` rebuilds the kernel in that container and compares it with the committed files: it needs docker only and runs in CI. A Go test in `internal/gpu/kernel` fails when the sources and `fatbin/SOURCE.sha256` disagree, so a kernel change without a rebuild does not pass `make test`. `make kernels` builds with a local `nvcc`, which is fine for experiments but gives a different fatbin with any other toolkit version: do not commit it.
 
 `vrf.cl` is compiled by the OpenCL driver at run time and needs no rebuild. The Metal kernel is a separate port, `internal/gpu/metal/vrf.metal`, which Metal compiles at run time: a change to the shared kernel has to be made there too.
 

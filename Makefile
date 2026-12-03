@@ -11,9 +11,9 @@ GOLDFLAGS += -X 'github.com/ethpandaops/eth2-val-tools/internal/cli.BuildCommit=
 # loaded at run time with purego and need neither cgo nor a toolkit.
 CGO_ENABLED ?= 1
 
-# The committed CUDA fatbin is built with this exact toolkit so it is byte-for-byte
-# reproducible (CUDA 12.8 is the last line that targets sm_50..sm_120).
-CUDA_IMAGE ?= nvidia/cuda:12.8.1-devel-ubuntu22.04
+# The committed CUDA fatbin is built in a container with a pinned toolkit, so it is
+# byte-for-byte reproducible: see internal/gpu/kernel/Dockerfile and the Makefile next to it.
+KERNEL_DIR := internal/gpu/kernel
 
 .PHONY: all build test lint check kernels kernels-docker kernels-check docker clean help
 
@@ -39,17 +39,17 @@ check:
 	go test -race -vet=off ./...
 	env CGO_ENABLED=0 go build ./...
 
-## kernels: build the CUDA fatbin with the local nvcc
+## kernels: build the CUDA fatbin with the local nvcc (experiments, do not commit)
 kernels:
-	$(MAKE) -C internal/gpu/kernel
+	$(MAKE) -C $(KERNEL_DIR)
 
-## kernels-docker: build the committed CUDA fatbin reproducibly inside the pinned container
+## kernels-docker: rebuild the committed CUDA fatbin in the pinned container (needs docker only)
 kernels-docker:
-	docker run --rm -v "$(CURDIR):/src" -w /src -u "$$(id -u):$$(id -g)" $(CUDA_IMAGE) make -B -C internal/gpu/kernel
+	$(MAKE) -C $(KERNEL_DIR) docker
 
-## kernels-check: rebuild the CUDA fatbin and verify it matches the committed one
+## kernels-check: rebuild the CUDA fatbin in the pinned container and verify the committed one
 kernels-check:
-	$(MAKE) -C internal/gpu/kernel check
+	$(MAKE) -C $(KERNEL_DIR) docker-check
 
 ## docker: build the image from source
 docker:

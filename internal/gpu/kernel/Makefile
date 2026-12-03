@@ -3,9 +3,16 @@
 # The outputs (fatbin/vrf.fatbin.gz and fatbin/SOURCE.sha256) are COMMITTED, so a plain
 # 'go build' or 'go install' yields a CUDA-capable binary without any toolkit. The build is
 # deterministic: no debug or line info, sources passed by relative path, gzip without name
-# or timestamp, stable architecture order. The committed files are built with the
-# nvidia/cuda:12.8.1-devel-ubuntu22.04 container ('make kernels-docker' in the repository
-# root), the last toolkit line that targets sm_50 .. sm_120.
+# or timestamp, stable architecture order. The committed files are built in the container
+# of the Dockerfile next to this file, which pins the toolkit (CUDA 12.8, the last line
+# that targets sm_50 .. sm_120).
+#
+# In the pinned container (needs docker, no CUDA toolkit):
+#
+#   make docker               # rebuild fatbin/, this is what gets committed
+#   make docker-check         # rebuild and compare with the committed fatbin/
+#
+# With a local nvcc (experiments):
 #
 #   make                      # every arch of CUDA_ARCHS plus PTX for the newest one
 #   make CUDA_ARCHS=86        # one arch plus its PTX (never commit this)
@@ -18,6 +25,10 @@ NVCC       ?= nvcc
 CUDA_ARCHS ?= 50 52 60 61 70 75 80 86 89 90 100 120
 NVCC_FLAGS ?= -O3
 OUT_DIR    ?= fatbin
+DOCKER     ?= docker
+
+# nvcc output can depend on the host architecture, so the container always runs as amd64.
+DOCKER_BUILD := $(DOCKER) build --platform linux/amd64
 
 SOURCES := platform.h vrf.h vrf.cu
 FATBIN  := $(OUT_DIR)/vrf.fatbin.gz
@@ -30,7 +41,7 @@ MAXARCH   := $(lastword $(ARCHS))
 GENCODE   := $(foreach a,$(ARCHS),-gencode arch=compute_$(a),code=sm_$(a)) \
              -gencode arch=compute_$(MAXARCH),code=compute_$(MAXARCH)
 
-.PHONY: all info check clean
+.PHONY: all info check docker docker-check clean
 
 all: info $(FATBIN)
 
@@ -68,6 +79,15 @@ check:
 		fi; \
 	done; \
 	exit $$rc
+
+# Build in the pinned container and export the two files into fatbin/.
+docker:
+	$(DOCKER_BUILD) --target fatbin --output type=local,dest=fatbin .
+	@ls -l $(FATBIN) $(SUMFILE)
+
+# Run 'make check' in the pinned container: the build fails when the files differ.
+docker-check:
+	$(DOCKER_BUILD) --target check --progress=plain .
 
 clean:
 	rm -f fatbin/vrf.fatbin fatbin/vrf.fatbin.gz fatbin/SOURCE.sha256
