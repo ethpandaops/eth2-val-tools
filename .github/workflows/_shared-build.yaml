@@ -157,14 +157,14 @@ jobs:
         go mod download
 
     # build binaries
-    # cgo uses the MinGW-w64 gcc of the runner image. `go build -o bin/eth2-val-tools`
-    # adds no .exe suffix, so the binary is renamed after the build.
+    # cgo uses the MinGW-w64 gcc of the runner image. The Makefile names the binary
+    # bin/eth2-val-tools.exe on windows (go env GOEXE).
     - name: Build windows binary
       shell: bash
       run: |
         gcc --version
         make build ${RELEASE:+VERSION=$RELEASE}
-        if [ -f bin/eth2-val-tools ]; then mv bin/eth2-val-tools bin/eth2-val-tools.exe; fi
+        test -f bin/eth2-val-tools.exe
       env:
         RELEASE: ${{ inputs.release }}
         CGO_ENABLED: 1
