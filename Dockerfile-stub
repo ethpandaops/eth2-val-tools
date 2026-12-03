@@ -1,0 +1,10 @@
+
+# final stage: the image of a prebuilt bin/eth2-val-tools (built by CI on the target architecture)
+FROM debian:stable-slim
+WORKDIR /app
+ENV PATH="$PATH:/app"
+# No CUDA or OpenCL packages: with `docker run --gpus all` the NVIDIA container toolkit
+# mounts libcuda.so.1 and its OpenCL ICD into the container.
+ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
+COPY bin/* /app
+ENTRYPOINT ["./eth2-val-tools"]

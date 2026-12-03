@@ -1,0 +1,117 @@
+
+name: Reusable check workflow
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# shared check jobs
+jobs:
+  check_source:
+    name: Run code checks
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    # setup global dependencies
+    - name: Set up go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: go.mod
+
+    - name: Verify dependencies
+      run: go mod verify
+
+    - name: Run go vet
+      run: go vet ./...
+
+    - name: Check go fmt
+      run: if [ "$(gofmt -s -l . | wc -l)" -gt 0 ]; then gofmt -s -l .; exit 1; fi
+
+    # Pinned rather than @latest: the go directive of both tools tracks the current Go
+    # release, so @latest starts requiring a newer toolchain than the one of go.mod
+    # and fails to install under GOTOOLCHAIN=local. Bump these with the go directive.
+    - name: Install staticcheck
+      run: go install honnef.co/go/tools/cmd/staticcheck@v0.8.1
+    - name: Run staticcheck
+      run: staticcheck ./...
+
+    - name: Install golangci-lint
+      run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+    - name: Run golangci-lint
+      run: golangci-lint run ./...
+
+    - name: Run tests
+      run: go test -race -vet=off ./...
+
+    - name: Build eth2-val-tools
+      run: make build
+
+    # cgo is optional: without it there is no leanXMSS, everything else must build
+    - name: Build eth2-val-tools without cgo
+      run: go build ./...
+      env:
+        CGO_ENABLED: 0
+
+  check_kernels:
+    name: Verify committed CUDA kernel
+    runs-on: ubuntu-latest
+    # The fatbin embedded in the binary is committed so `go install` works
+    # without the CUDA toolkit. It must be reproducible from the kernel
+    # sources with this exact toolkit image (see `make kernels-docker`).
+    container: nvidia/cuda:12.8.1-devel-ubuntu22.04
+    steps:
+    # git before the checkout, so it is a clone and not an archive download
+    - name: Install make and git
+      run: apt-get update && apt-get install -y --no-install-recommends make gzip git ca-certificates
+
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Rebuild the kernel and compare with the committed fatbin
+      run: |
+        git config --global --add safe.directory "$GITHUB_WORKSPACE"
+        make kernels-check || { echo "::error::The committed fatbin differs from a fresh build. Run 'make kernels-docker' and commit the result."; exit 1; }
+
+  check_opencl:
+    name: Run OpenCL kernel tests (pocl)
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Set up go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: go.mod
+
+    # pocl is an OpenCL implementation for the CPU, loaded through the ICD loader
+    - name: Install pocl
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y pocl-opencl-icd ocl-icd-libopencl1
+
+    # Runs the shared kernel source through a real OpenCL compiler. The first variable
+    # admits CPU devices, the second turns "no device" from a skip into a failure.
+    - name: Run OpenCL tests
+      run: go test ./internal/gpu/opencl/...
+      env:
+        ETH2_VAL_TOOLS_OPENCL_CPU: 1
+        ETH2_VAL_TOOLS_REQUIRE_OPENCL: 1
+
+  check_macos:
+    name: Run tests on macos (Metal)
+    runs-on: macos-26
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Set up go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: go.mod
+
+    # Compiles the Metal backend (cgo + Objective-C). Its conformance test runs where
+    # the runner exposes a device and skips otherwise.
+    - name: Run tests
+      run: go test ./...
+      env:
+        CGO_ENABLED: 1

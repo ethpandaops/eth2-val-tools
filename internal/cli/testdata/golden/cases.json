@@ -1,0 +1,385 @@
+[
+  {
+    "name": "pubkeys",
+    "args": [
+      "pubkeys",
+      "--validators-mnemonic",
+      "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "--source-min",
+      "0",
+      "--source-max",
+      "4"
+    ],
+    "stdout": "pubkeys.stdout",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "deposit_data_0x00",
+    "args": [
+      "deposit-data",
+      "--validators-mnemonic",
+      "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "--withdrawal-credentials-type",
+      "0x00",
+      "--withdrawals-mnemonic",
+      "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "--source-min",
+      "0",
+      "--source-max",
+      "3",
+      "--fork-version",
+      "0x10000038"
+    ],
+    "stdout": "deposit_data_0x00.stdout",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "deposit_data_0x00_json_list",
+    "args": [
+      "deposit-data",
+      "--validators-mnemonic",
+      "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "--withdrawal-credentials-type",
+      "0x00",
+      "--withdrawals-mnemonic",
+      "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "--source-min",
+      "0",
+      "--source-max",
+      "3",
+      "--fork-version",
+      "0x10000038",
+      "--as-json-list"
+    ],
+    "stdout": "deposit_data_0x00_json_list.stdout",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "deposit_data_0x01",
+    "args": [
+      "deposit-data",
+      "--validators-mnemonic",
+      "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "--withdrawal-credentials-type",
+      "0x01",
+      "--withdrawal-address",
+      "0x742d35Cc6634C0532925a3b8D73e684B8F8832B2",
+      "--source-min",
+      "0",
+      "--source-max",
+      "3",
+      "--fork-version",
+      "0x10000038"
+    ],
+    "stdout": "deposit_data_0x01.stdout",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "deposit_data_0x01_json_list",
+    "args": [
+      "deposit-data",
+      "--validators-mnemonic",
+      "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "--withdrawal-credentials-type",
+      "0x01",
+      "--withdrawal-address",
+      "0x742d35Cc6634C0532925a3b8D73e684B8F8832B2",
+      "--source-min",
+      "0",
+      "--source-max",
+      "3",
+      "--fork-version",
+      "0x10000038",
+      "--as-json-list"
+    ],
+    "stdout": "deposit_data_0x01_json_list.stdout",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "deposit_data_0x02",
+    "args": [
+      "deposit-data",
+      "--validators-mnemonic",
+      "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "--withdrawal-credentials-type",
+      "0x02",
+      "--withdrawal-address",
+      "0x742d35Cc6634C0532925a3b8D73e684B8F8832B2",
+      "--source-min",
+      "0",
+      "--source-max",
+      "3",
+      "--fork-version",
+      "0x10000038"
+    ],
+    "stdout": "deposit_data_0x02.stdout",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "deposit_data_0x02_json_list",
+    "args": [
+      "deposit-data",
+      "--validators-mnemonic",
+      "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "--withdrawal-credentials-type",
+      "0x02",
+      "--withdrawal-address",
+      "0x742d35Cc6634C0532925a3b8D73e684B8F8832B2",
+      "--source-min",
+      "0",
+      "--source-max",
+      "3",
+      "--fork-version",
+      "0x10000038",
+      "--as-json-list"
+    ],
+    "stdout": "deposit_data_0x02_json_list.stdout",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "deposit_data_0xb0",
+    "args": [
+      "deposit-data",
+      "--validators-mnemonic",
+      "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "--withdrawal-credentials-type",
+      "0xb0",
+      "--withdrawal-address",
+      "0x742d35Cc6634C0532925a3b8D73e684B8F8832B2",
+      "--source-min",
+      "0",
+      "--source-max",
+      "3",
+      "--fork-version",
+      "0x10000038"
+    ],
+    "stdout": "deposit_data_0xb0.stdout",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "deposit_data_0xb0_json_list",
+    "args": [
+      "deposit-data",
+      "--validators-mnemonic",
+      "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "--withdrawal-credentials-type",
+      "0xb0",
+      "--withdrawal-address",
+      "0x742d35Cc6634C0532925a3b8D73e684B8F8832B2",
+      "--source-min",
+      "0",
+      "--source-max",
+      "3",
+      "--fork-version",
+      "0x10000038",
+      "--as-json-list"
+    ],
+    "stdout": "deposit_data_0xb0_json_list.stdout",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "deposit_data_0x02_amount",
+    "args": [
+      "deposit-data",
+      "--validators-mnemonic",
+      "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "--withdrawal-credentials-type",
+      "0x02",
+      "--withdrawal-address",
+      "0x742d35Cc6634C0532925a3b8D73e684B8F8832B2",
+      "--source-min",
+      "0",
+      "--source-max",
+      "3",
+      "--fork-version",
+      "0x10000038",
+      "--amount",
+      "2048000000000"
+    ],
+    "stdout": "deposit_data_0x02_amount.stdout",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "bls_address_change",
+    "args": [
+      "bls-address-change",
+      "--withdrawals-mnemonic",
+      "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "--source-min",
+      "0",
+      "--source-max",
+      "3",
+      "--fork-version",
+      "0x10000038",
+      "--genesis-validators-root",
+      "0x4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95",
+      "--execution-address",
+      "0x742d35Cc6634C0532925a3b8D73e684B8F8832B2"
+    ],
+    "stdout": "bls_address_change.stdout",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "bls_address_change_json_list",
+    "args": [
+      "bls-address-change",
+      "--withdrawals-mnemonic",
+      "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "--source-min",
+      "0",
+      "--source-max",
+      "3",
+      "--fork-version",
+      "0x10000038",
+      "--genesis-validators-root",
+      "0x4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95",
+      "--execution-address",
+      "0x742d35Cc6634C0532925a3b8D73e684B8F8832B2",
+      "--as-json-list"
+    ],
+    "stdout": "bls_address_change_json_list.stdout",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "pq_seeds_validator",
+    "args": [
+      "pq-seeds",
+      "--mnemonic",
+      "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "--chain-id",
+      "560048",
+      "--source-min",
+      "0",
+      "--source-max",
+      "3",
+      "--role",
+      "validator"
+    ],
+    "stdout": "pq_seeds_validator.stdout",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "pq_seeds_builder",
+    "args": [
+      "pq-seeds",
+      "--mnemonic",
+      "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "--chain-id",
+      "560048",
+      "--source-min",
+      "0",
+      "--source-max",
+      "3",
+      "--role",
+      "builder"
+    ],
+    "stdout": "pq_seeds_builder.stdout",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "pq_seeds_passphrase",
+    "args": [
+      "pq-seeds",
+      "--mnemonic",
+      "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "--passphrase",
+      "TREZOR",
+      "--chain-id",
+      "1",
+      "--source-min",
+      "0",
+      "--source-max",
+      "3"
+    ],
+    "stdout": "pq_seeds_passphrase.stdout",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "pq_seeds_json_list",
+    "args": [
+      "pq-seeds",
+      "--mnemonic",
+      "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "--chain-id",
+      "560048",
+      "--source-min",
+      "0",
+      "--source-max",
+      "3",
+      "--as-json-list"
+    ],
+    "stdout": "pq_seeds_json_list.stdout",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "error_invalid_mnemonic",
+    "args": [
+      "pubkeys",
+      "--validators-mnemonic",
+      "abandon abandon abandon",
+      "--source-min",
+      "0",
+      "--source-max",
+      "4"
+    ],
+    "stdout": "",
+    "stderr": "error_invalid_mnemonic.stderr",
+    "exit": 1
+  },
+  {
+    "name": "error_deposit_data_0x01_no_address",
+    "args": [
+      "deposit-data",
+      "--validators-mnemonic",
+      "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "--withdrawal-credentials-type",
+      "0x01",
+      "--source-min",
+      "0",
+      "--source-max",
+      "3",
+      "--fork-version",
+      "0x10000038"
+    ],
+    "stdout": "",
+    "stderr": "error_deposit_data_0x01_no_address.stderr",
+    "exit": 1
+  },
+  {
+    "name": "error_deposit_data_bad_credentials_type",
+    "args": [
+      "deposit-data",
+      "--validators-mnemonic",
+      "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "--withdrawal-credentials-type",
+      "0x05",
+      "--withdrawal-address",
+      "0x742d35Cc6634C0532925a3b8D73e684B8F8832B2",
+      "--source-min",
+      "0",
+      "--source-max",
+      "3",
+      "--fork-version",
+      "0x10000038"
+    ],
+    "stdout": "",
+    "stderr": "error_deposit_data_bad_credentials_type.stderr",
+    "exit": 1
+  }
+]

@@ -1,0 +1,9 @@
+/bin/
+/ai_plans/
+/assigned_data/
+*.test
+*.out
+*.pprof
+/internal/gpu/kernel/fatbin/*.fatbin
+.idea/
+.vscode/

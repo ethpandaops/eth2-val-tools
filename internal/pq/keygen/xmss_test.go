@@ -1,0 +1,404 @@
+package keygen
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	logrustest "github.com/sirupsen/logrus/hooks/test"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/ethpandaops/eth2-val-tools/internal/pq/erc8517"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq/erc8519"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq/xmss"
+)
+
+// keystoreDir is an output directory with the secrets directory Generator.Run makes.
+func keystoreDir(t *testing.T) string {
+	t.Helper()
+
+	out := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(out, "secrets"), os.ModePerm))
+
+	return out
+}
+
+// fileMode is the mode a file gets that is created with the given permissions, which
+// the umask of the test process may narrow.
+func fileMode(t *testing.T, perm os.FileMode) os.FileMode {
+	t.Helper()
+
+	probe := filepath.Join(t.TempDir(), "probe")
+	require.NoError(t, os.WriteFile(probe, nil, perm))
+
+	info, err := os.Stat(probe)
+	require.NoError(t, err)
+
+	return info.Mode()
+}
+
+func TestWriteKeystore(t *testing.T) {
+	accountSeed := mustHex32(t, testAccountSeed)
+	pubkey := mustHex32(t, testPubkey)
+	pubHex := "0x" + testPubkey
+
+	t.Run("writes the password and the keystore", func(t *testing.T) {
+		out := keystoreDir(t)
+		keystorePath := filepath.Join(out, "keys", pubHex, "voting-keystore.json")
+		secretPath := filepath.Join(out, "secrets", pubHex)
+
+		require.NoError(t, writeKeystore(out, accountSeed, pubkey, testPath))
+
+		keystoreJSON := readFile(t, keystorePath)
+		password := readFile(t, secretPath)
+
+		// 32 random bytes as URL-safe base64.
+		entropy, err := base64.URLEncoding.DecodeString(string(password))
+		require.NoError(t, err)
+		assert.Len(t, entropy, 32)
+		assert.NotEqual(t, make([]byte, 32), entropy)
+
+		decrypted, err := erc8519.Decrypt(keystoreJSON, password)
+		require.NoError(t, err)
+		assert.Equal(t, accountSeed, decrypted)
+
+		_, err = erc8519.Decrypt(keystoreJSON, append([]byte("x"), password...))
+		require.ErrorIs(t, err, erc8519.ErrInvalidPassword)
+
+		var parsed erc8519.Keystore
+
+		require.NoError(t, json.Unmarshal(keystoreJSON, &parsed))
+		assert.Equal(t, testPath, parsed.Path)
+		assert.Equal(t, testPubkey, parsed.Pubkey)
+		assert.Equal(t, pubHex, parsed.Description)
+		assert.Equal(t, erc8519.Scheme, parsed.Scheme)
+		assert.Equal(t, erc8519.Version, parsed.Version)
+
+		// The keystore file is the plain JSON encoding of the keystore.
+		encoded, err := json.Marshal(&parsed)
+		require.NoError(t, err)
+		assert.JSONEq(t, string(encoded), string(keystoreJSON))
+		assert.NotContains(t, string(keystoreJSON), "\n")
+		assert.NotContains(t, string(keystoreJSON), testAccountSeed)
+		assert.NotContains(t, string(keystoreJSON), string(password))
+
+		// Passwords are for the owner only, keystores for everybody.
+		secretInfo, err := os.Stat(secretPath)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o600), secretInfo.Mode())
+
+		keystoreInfo, err := os.Stat(keystorePath)
+		require.NoError(t, err)
+		assert.Equal(t, fileMode(t, 0o644), keystoreInfo.Mode())
+		assert.Zero(t, keystoreInfo.Mode().Perm()&0o111)
+
+		dirProbe := filepath.Join(t.TempDir(), "a", "b")
+		require.NoError(t, os.MkdirAll(dirProbe, os.ModePerm))
+
+		wantDir, err := os.Stat(dirProbe)
+		require.NoError(t, err)
+
+		for _, dir := range []string{filepath.Join(out, "keys"), filepath.Join(out, "keys", pubHex)} {
+			info, err := os.Stat(dir)
+			require.NoError(t, err)
+			assert.Equal(t, wantDir.Mode(), info.Mode(), dir)
+		}
+	})
+
+	t.Run("every keystore has its own password", func(t *testing.T) {
+		first, second := keystoreDir(t), keystoreDir(t)
+
+		require.NoError(t, writeKeystore(first, accountSeed, pubkey, testPath))
+		require.NoError(t, writeKeystore(second, accountSeed, pubkey, testPath))
+
+		assert.NotEqual(t, readFile(t, filepath.Join(first, "secrets", pubHex)),
+			readFile(t, filepath.Join(second, "secrets", pubHex)))
+	})
+
+	t.Run("leaves an existing keystore and its password alone", func(t *testing.T) {
+		out := keystoreDir(t)
+		keystorePath := filepath.Join(out, "keys", pubHex, "voting-keystore.json")
+		secretPath := filepath.Join(out, "secrets", pubHex)
+
+		require.NoError(t, writeKeystore(out, accountSeed, pubkey, testPath))
+
+		keystoreJSON := readFile(t, keystorePath)
+		password := readFile(t, secretPath)
+
+		require.NoError(t, writeKeystore(out, accountSeed, pubkey, testPath))
+
+		assert.Equal(t, keystoreJSON, readFile(t, keystorePath))
+		assert.Equal(t, password, readFile(t, secretPath))
+	})
+
+	t.Run("does not look into an existing keystore", func(t *testing.T) {
+		out := keystoreDir(t)
+		keystorePath := filepath.Join(out, "keys", pubHex, "voting-keystore.json")
+
+		require.NoError(t, os.MkdirAll(filepath.Dir(keystorePath), os.ModePerm))
+		require.NoError(t, os.WriteFile(keystorePath, []byte("kept"), 0o644))
+
+		require.NoError(t, writeKeystore(out, accountSeed, pubkey, testPath))
+
+		assert.Equal(t, []byte("kept"), readFile(t, keystorePath))
+		assert.NoFileExists(t, filepath.Join(out, "secrets", pubHex))
+	})
+
+	t.Run("replaces the password of a keystore that was not written", func(t *testing.T) {
+		out := keystoreDir(t)
+		secretPath := filepath.Join(out, "secrets", pubHex)
+
+		require.NoError(t, os.WriteFile(secretPath, []byte("password of a keystore that is not there"), 0o600))
+		require.NoError(t, writeKeystore(out, accountSeed, pubkey, testPath))
+
+		password := readFile(t, secretPath)
+		keystoreJSON := readFile(t, filepath.Join(out, "keys", pubHex, "voting-keystore.json"))
+
+		decrypted, err := erc8519.Decrypt(keystoreJSON, password)
+		require.NoError(t, err)
+		assert.Equal(t, accountSeed, decrypted)
+	})
+
+	t.Run("writes the password before the keystore", func(t *testing.T) {
+		// The keystore file is a link into a directory that does not exist: it is
+		// not there for os.Stat and cannot be written.
+		out := keystoreDir(t)
+		keyDir := filepath.Join(out, "keys", pubHex)
+		keystorePath := filepath.Join(keyDir, "voting-keystore.json")
+
+		require.NoError(t, os.MkdirAll(keyDir, os.ModePerm))
+
+		if err := os.Symlink(filepath.Join(out, "missing", "keystore.json"), keystorePath); err != nil {
+			t.Skipf("no symbolic links: %v", err)
+		}
+
+		err := writeKeystore(out, accountSeed, pubkey, testPath)
+		require.ErrorIs(t, err, os.ErrNotExist)
+		require.ErrorContains(t, err, "voting-keystore.json")
+
+		_, err = os.Stat(keystorePath)
+		require.ErrorIs(t, err, os.ErrNotExist)
+
+		password := readFile(t, filepath.Join(out, "secrets", pubHex))
+		assert.Len(t, password, base64.URLEncoding.EncodedLen(32))
+	})
+
+	t.Run("writes no keystore without its password", func(t *testing.T) {
+		out := t.TempDir() // no secrets directory
+
+		err := writeKeystore(out, accountSeed, pubkey, testPath)
+		require.ErrorIs(t, err, os.ErrNotExist)
+		require.ErrorContains(t, err, filepath.Join("secrets", pubHex))
+
+		assert.NoFileExists(t, filepath.Join(out, "keys", pubHex, "voting-keystore.json"))
+	})
+
+	t.Run("fails when the keystore cannot be looked at", func(t *testing.T) {
+		// keys is a file: the keystore path is neither there nor missing.
+		out := keystoreDir(t)
+		require.NoError(t, os.WriteFile(filepath.Join(out, "keys"), nil, 0o644))
+
+		require.Error(t, writeKeystore(out, accountSeed, pubkey, testPath))
+		assert.NoFileExists(t, filepath.Join(out, "secrets", pubHex))
+	})
+}
+
+// xmssStageRun is one run of the leanXMSS stage on the files of a directory.
+type xmssStageRun struct {
+	cfg Config
+}
+
+func (r xmssStageRun) keyPath() string {
+	return filepath.Join(r.cfg.OutDir, "keys.bin")
+}
+
+func (r xmssStageRun) cachePath() string {
+	return filepath.Join(r.cfg.OutDir, "caches.xmss")
+}
+
+func (r xmssStageRun) run(ctx context.Context, t *testing.T) (*logrustest.Hook, error) {
+	t.Helper()
+
+	keys, err := openRecordFile(r.keyPath(), KeyRecordSize)
+	require.NoError(t, err)
+
+	log, hook := logrustest.NewNullLogger()
+	stage := &xmssStage{log: log, cfg: r.cfg, keys: keys}
+
+	if r.cfg.XMSSCache {
+		stage.caches, err = openRecordFile(r.cachePath(), xmss.CacheSize)
+		require.NoError(t, err)
+	}
+
+	runErr := stage.run(ctx)
+
+	require.NoError(t, keys.Close())
+
+	if stage.caches != nil {
+		require.NoError(t, stage.caches.Close())
+	}
+
+	return hook, runErr
+}
+
+func TestXMSSStageUnsupported(t *testing.T) {
+	if xmss.Supported {
+		t.Skip("this build has leanXMSS support")
+	}
+
+	for _, cache := range []bool{false, true} {
+		stage := xmssStageRun{cfg: Config{
+			Seed: testSeed(), ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 0, AccountMax: 3,
+			OutDir: keystoreDir(t), Keystores: true, XMSSCache: cache, MaxParallel: 1,
+		}}
+
+		hook, err := stage.run(context.Background(), t)
+		require.ErrorIs(t, err, xmss.ErrUnsupported)
+		require.ErrorContains(t, err, "failed to build the leanXMSS key of account 0: ")
+
+		assert.Empty(t, hook.AllEntries())
+		assert.Empty(t, readFile(t, stage.keyPath()))
+		assert.NoDirExists(t, filepath.Join(stage.cfg.OutDir, "keys"))
+	}
+}
+
+func TestXMSSStage(t *testing.T) {
+	requireXMSS(t)
+
+	ctx := context.Background()
+	seed := testSeed()
+	stage := xmssStageRun{cfg: Config{
+		Seed: seed, ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 0, AccountMax: 2,
+		OutDir: keystoreDir(t), Keystores: true, XMSSCache: true, MaxParallel: 2,
+	}}
+
+	// The stage writes the first half of a key record and leaves the second half,
+	// the VRF root, to the other stage.
+	roots := make([]byte, 2*KeyRecordSize)
+	for i := range roots {
+		roots[i] = 0x5a
+	}
+
+	require.NoError(t, os.WriteFile(stage.keyPath(), roots, 0o644))
+
+	hook, err := stage.run(ctx, t)
+	require.NoError(t, err)
+
+	keys := readFile(t, stage.keyPath())
+	caches := readFile(t, stage.cachePath())
+
+	require.Len(t, keys, 2*KeyRecordSize)
+	require.Len(t, caches, 2*xmss.CacheSize)
+
+	t.Run("public keys", func(t *testing.T) {
+		assert.Equal(t, testPubkey, hex.EncodeToString(keys[:32]))
+		assert.NotEqual(t, keys[:32], keys[64:96])
+		assert.NotEqual(t, roots[:32], keys[64:96])
+		assert.Equal(t, roots[32:64], keys[32:64])
+		assert.Equal(t, roots[32:64], keys[96:128])
+	})
+
+	t.Run("tree caches", func(t *testing.T) {
+		for account := range uint64(2) {
+			seeds, err := erc8517.Derive(seed, 1, erc8517.RoleValidator, account)
+			require.NoError(t, err)
+
+			pubkey := [32]byte(keys[account*KeyRecordSize:])
+			cache := caches[account*xmss.CacheSize : (account+1)*xmss.CacheSize]
+
+			require.NoError(t, xmss.VerifyCache(seeds.XMSS, pubkey, cache), "account %d", account)
+		}
+
+		assert.Equal(t, testXMSSSeed, func() string {
+			seeds, err := erc8517.Derive(seed, 1, erc8517.RoleValidator, 0)
+			require.NoError(t, err)
+
+			return hex.EncodeToString(seeds.XMSS[:])
+		}())
+	})
+
+	t.Run("keystores", func(t *testing.T) {
+		for account := range uint64(2) {
+			pubkey := hex.EncodeToString(keys[account*KeyRecordSize : account*KeyRecordSize+32])
+
+			var parsed erc8519.Keystore
+
+			keystoreJSON := readFile(t, filepath.Join(stage.cfg.OutDir, "keys", "0x"+pubkey,
+				"voting-keystore.json"))
+			require.NoError(t, json.Unmarshal(keystoreJSON, &parsed))
+
+			assert.Equal(t, erc8517.AccountPath(1, erc8517.RoleValidator, account), parsed.Path)
+			assert.Equal(t, pubkey, parsed.Pubkey)
+			assert.FileExists(t, filepath.Join(stage.cfg.OutDir, "secrets", "0x"+pubkey))
+		}
+	})
+
+	t.Run("log", func(t *testing.T) {
+		assert.Equal(t, []string{"leanXMSS public key 2/2"}, messages(hook, ""))
+	})
+
+	t.Run("cancelled before the run", func(t *testing.T) {
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+
+		idle := xmssStageRun{cfg: stage.cfg}
+		idle.cfg.OutDir = keystoreDir(t)
+
+		hook, err := idle.run(cancelled, t)
+		require.Equal(t, context.Canceled, err)
+
+		assert.Empty(t, hook.AllEntries())
+		assert.Empty(t, readFile(t, idle.keyPath()))
+		assert.Empty(t, readFile(t, idle.cachePath()))
+		assert.NoDirExists(t, filepath.Join(idle.cfg.OutDir, "keys"))
+	})
+
+	t.Run("public key only", func(t *testing.T) {
+		// Without tree caches the key is derived another way; account 1 alone leaves
+		// a hole for account 0.
+		plain := xmssStageRun{cfg: Config{
+			Seed: seed, ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 1, AccountMax: 2,
+			OutDir: keystoreDir(t), MaxParallel: 4,
+		}}
+
+		hook, err := plain.run(ctx, t)
+		require.NoError(t, err)
+
+		plainKeys := readFile(t, plain.keyPath())
+
+		require.Len(t, plainKeys, KeyRecordSize+32)
+		assert.Equal(t, make([]byte, KeyRecordSize), plainKeys[:KeyRecordSize])
+		assert.Equal(t, keys[64:96], plainKeys[64:])
+
+		assert.NoFileExists(t, plain.cachePath())
+		assert.NoDirExists(t, filepath.Join(plain.cfg.OutDir, "keys"))
+
+		secrets, err := os.ReadDir(filepath.Join(plain.cfg.OutDir, "secrets"))
+		require.NoError(t, err)
+		assert.Empty(t, secrets)
+
+		assert.Equal(t, []string{"leanXMSS public key 1/1"}, messages(hook, ""))
+	})
+
+	t.Run("the first error stops the stage", func(t *testing.T) {
+		// Without the secrets directory the keystore of the first account fails;
+		// its public key is written by then, and no other key is started.
+		failing := xmssStageRun{cfg: Config{
+			Seed: seed, ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 0, AccountMax: 3,
+			OutDir: t.TempDir(), Keystores: true, MaxParallel: 1,
+		}}
+
+		hook, err := failing.run(ctx, t)
+		require.ErrorIs(t, err, os.ErrNotExist)
+		require.ErrorContains(t, err, "failed to build the leanXMSS key of account 0: ")
+		require.ErrorContains(t, err, filepath.Join("secrets", "0x"+testPubkey))
+
+		assert.Equal(t, keys[:32], readFile(t, failing.keyPath()))
+		assert.Empty(t, hook.AllEntries())
+	})
+}

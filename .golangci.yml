@@ -1,0 +1,43 @@
+version: "2"
+run:
+  timeout: 5m
+linters:
+  default: standard
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - misspell
+    - revive
+    - gosec
+    - unconvert
+    - unparam
+    - nilerr
+    - errorlint
+    - prealloc
+    - bodyclose
+  settings:
+    gosec:
+      excludes:
+        - G115 # integer conversions are deliberate in the tree and kernel code
+        # Output file modes are part of the contract with the tools that read the keys
+        # (containers running as another user): see decision D12 of the rewrite plan.
+        - G301
+        - G302
+        - G306
+    revive:
+      rules:
+        - name: exported
+          disabled: true
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - gosec
+          - errcheck
+formatters:
+  enable:
+    - gofmt
+    - goimports

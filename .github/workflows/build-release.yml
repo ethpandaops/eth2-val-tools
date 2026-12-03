@@ -1,0 +1,115 @@
+
+name: Build Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version Number ('0.x.y')"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build_binaries:
+    name: "Build eth2-val-tools"
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/_shared-build.yaml
+    with:
+      release: "v${{ inputs.version }}"
+      docker: true
+      docker_repository: "ghcr.io/ethpandaops/eth2-val-tools"
+      docker_tag_prefix: "v${{ inputs.version }}"
+      additional_tags: "v${{ inputs.version }} latest"
+
+  create_release:
+    name: Create Release
+    needs: [build_binaries]
+    runs-on: ubuntu-latest
+    steps:
+    # full history and all tags, for the changelog since the previous release
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+        ref: ${{ github.sha }}
+    - name: "Generate release changelog"
+      id: changelog
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        prev_tag=$(git tag --sort=-version:refname | grep -e "^v[0-9.]*$" | grep -vx "v$VERSION" | head -n 1 || true)
+        echo "previous release: $prev_tag"
+        if [ "$prev_tag" ]; then
+          changelog=$(git log --oneline --no-decorate $prev_tag..HEAD)
+        else
+          changelog=$(git log --oneline --no-decorate)
+        fi
+        echo "changelog<<EOF" >> $GITHUB_OUTPUT
+        echo " - ${changelog//$'\n'/$'\n' - }" >> $GITHUB_OUTPUT
+        echo "EOF" >> $GITHUB_OUTPUT
+
+    # download build artifacts
+    - name: "Download build artifacts"
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+
+    # generate release artifacts
+    - name: "Generate release package: eth2-val-tools_${{ inputs.version }}_windows_amd64.zip"
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        cd eth2-val-tools_windows_amd64
+        zip -r -q "../eth2-val-tools_${VERSION}_windows_amd64.zip" .
+    - name: "Generate release package: eth2-val-tools_${{ inputs.version }}_linux_amd64.tar.gz"
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        cd eth2-val-tools_linux_amd64
+        chmod +x eth2-val-tools
+        tar -czf "../eth2-val-tools_${VERSION}_linux_amd64.tar.gz" .
+    - name: "Generate release package: eth2-val-tools_${{ inputs.version }}_linux_arm64.tar.gz"
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        cd eth2-val-tools_linux_arm64
+        chmod +x eth2-val-tools
+        tar -czf "../eth2-val-tools_${VERSION}_linux_arm64.tar.gz" .
+    - name: "Generate release package: eth2-val-tools_${{ inputs.version }}_darwin_arm64.tar.gz"
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        cd eth2-val-tools_darwin_arm64
+        chmod +x eth2-val-tools
+        tar -czf "../eth2-val-tools_${VERSION}_darwin_arm64.tar.gz" .
+
+    # create draft release
+    # The tag is created at the built commit when the draft is published.
+    - name: Create draft release
+      uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+      with:
+        draft: true
+        prerelease: false
+        name: "v${{ inputs.version }}"
+        tag_name: "v${{ inputs.version }}"
+        target_commitish: ${{ github.sha }}
+        body: |
+          ### Changes
+          ${{ steps.changelog.outputs.changelog }}
+
+          ### Release Artifacts
+          Docker image: `ghcr.io/ethpandaops/eth2-val-tools:v${{ inputs.version }}`
+          | Release File  | Description |
+          | ------------- | ------------- |
+          | [eth2-val-tools_${{ inputs.version }}_windows_amd64.zip](https://github.com/ethpandaops/eth2-val-tools/releases/download/v${{ inputs.version }}/eth2-val-tools_${{ inputs.version }}_windows_amd64.zip) | eth2-val-tools for windows/amd64 |
+          | [eth2-val-tools_${{ inputs.version }}_linux_amd64.tar.gz](https://github.com/ethpandaops/eth2-val-tools/releases/download/v${{ inputs.version }}/eth2-val-tools_${{ inputs.version }}_linux_amd64.tar.gz) | eth2-val-tools for linux/amd64 |
+          | [eth2-val-tools_${{ inputs.version }}_linux_arm64.tar.gz](https://github.com/ethpandaops/eth2-val-tools/releases/download/v${{ inputs.version }}/eth2-val-tools_${{ inputs.version }}_linux_arm64.tar.gz) | eth2-val-tools for linux/arm64 |
+          | [eth2-val-tools_${{ inputs.version }}_darwin_arm64.tar.gz](https://github.com/ethpandaops/eth2-val-tools/releases/download/v${{ inputs.version }}/eth2-val-tools_${{ inputs.version }}_darwin_arm64.tar.gz) | eth2-val-tools for macos/arm64 |
+        files: |
+          eth2-val-tools_${{ inputs.version }}_windows_amd64.zip
+          eth2-val-tools_${{ inputs.version }}_linux_amd64.tar.gz
+          eth2-val-tools_${{ inputs.version }}_linux_arm64.tar.gz
+          eth2-val-tools_${{ inputs.version }}_darwin_arm64.tar.gz

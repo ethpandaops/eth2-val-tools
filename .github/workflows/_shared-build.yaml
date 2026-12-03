@@ -1,0 +1,390 @@
+
+name: Reusable build workflow
+on:
+  workflow_call:
+    inputs:
+      # =====================================================================================
+      # !!! DO NOT REMOVE THIS `ref` INPUT — INTENTIONAL, LOAD-BEARING BEHAVIOUR !!!
+      # -------------------------------------------------------------------------------------
+      # Callers (e.g. build-dev.yml) pass the PR HEAD sha here so every checkout below builds
+      # the EXACT branch code that was pushed. Without it, `actions/checkout` on a
+      # `pull_request` event silently defaults to `refs/pull/<N>/merge` — i.e. the branch
+      # MERGED WITH the base branch — which produces wrong/broken artifacts for any branch
+      # that has diverged from it.
+      #
+      # This is NOT a security hole: this workflow is only ever triggered via `pull_request`
+      # (NOT `pull_request_target`), so fork PRs run with a read-only token and NO secrets.
+      # Building untrusted PR head code in that context is safe — there is nothing to steal.
+      # Docker publishing (which needs a write token) is gated separately in the caller to
+      # same-repo PRs only.
+      # Empty default ('') makes checkout fall back to the event default, so push-triggered
+      # callers (build-master / build-release) that don't pass a ref keep working unchanged.
+      # =====================================================================================
+      ref:
+        description: 'Exact git ref/SHA to build (PR head sha). DO NOT REMOVE — see comment above.'
+        default: ''
+        required: false
+        type: string
+      release:
+        description: 'Version stamped into the binaries (default: git describe)'
+        default: ''
+        required: false
+        type: string
+      docker:
+        description: 'Build docker images'
+        default: false
+        required: false
+        type: boolean
+      docker_repository:
+        description: 'Image repository (ghcr.io/ethpandaops/<image>)'
+        default: ''
+        required: false
+        type: string
+      docker_tag_prefix:
+        description: 'Docker Image Tag Prefix'
+        default: ''
+        required: false
+        type: string
+      additional_tags:
+        description: 'Additional Docker image tags, separated by spaces'
+        default: ''
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+# shared build jobs
+# The binaries are built with cgo on the target platform: leanXMSS (pq-keys) links a
+# static library and the Metal backend is Objective-C. CUDA and OpenCL are loaded at
+# run time and need no toolkit here.
+jobs:
+  build_linux_amd64_binary:
+    name: Build linux/amd64 binary
+    runs-on: ubuntu-latest
+    outputs:
+      artifact_id: ${{ steps.upload_binary.outputs.artifact-id }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ inputs.ref }} # DO NOT REMOVE — builds exact branch HEAD, not the PR/base merge. See `ref` input def.
+
+    # setup global dependencies
+    - name: Set up go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: go.mod
+
+    # setup project dependencies
+    - name: Get dependencies
+      run: |
+        go mod download
+
+    # build binaries
+    - name: Build linux amd64 binary
+      shell: bash
+      run: |
+        make build ${RELEASE:+VERSION=$RELEASE}
+      env:
+        RELEASE: ${{ inputs.release }}
+        CGO_ENABLED: 1
+
+    # upload artifacts
+    - name: "Upload artifact: eth2-val-tools_linux_amd64"
+      id: upload_binary
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        path: ./bin/*
+        name: eth2-val-tools_linux_amd64
+        if-no-files-found: error
+
+  build_linux_arm64_binary:
+    name: Build linux/arm64 binary
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      artifact_id: ${{ steps.upload_binary.outputs.artifact-id }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ inputs.ref }} # DO NOT REMOVE — builds exact branch HEAD, not the PR/base merge. See `ref` input def.
+
+    # setup global dependencies
+    - name: Set up go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: go.mod
+
+    # setup project dependencies
+    - name: Get dependencies
+      run: |
+        go mod download
+
+    # build binaries
+    - name: Build linux arm64 binary
+      shell: bash
+      run: |
+        make build ${RELEASE:+VERSION=$RELEASE}
+      env:
+        RELEASE: ${{ inputs.release }}
+        CGO_ENABLED: 1
+
+    # upload artifacts
+    - name: "Upload artifact: eth2-val-tools_linux_arm64"
+      id: upload_binary
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        path: ./bin/*
+        name: eth2-val-tools_linux_arm64
+        if-no-files-found: error
+
+  build_windows_binary:
+    name: Build windows/amd64 binary
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ inputs.ref }} # DO NOT REMOVE — builds exact branch HEAD, not the PR/base merge. See `ref` input def.
+
+    # setup global dependencies
+    - name: Set up go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: go.mod
+
+    # setup project dependencies
+    - name: Get dependencies
+      run: |
+        go mod download
+
+    # build binaries
+    # cgo uses the MinGW-w64 gcc of the runner image. `go build -o bin/eth2-val-tools`
+    # adds no .exe suffix, so the binary is renamed after the build.
+    - name: Build windows binary
+      shell: bash
+      run: |
+        gcc --version
+        make build ${RELEASE:+VERSION=$RELEASE}
+        if [ -f bin/eth2-val-tools ]; then mv bin/eth2-val-tools bin/eth2-val-tools.exe; fi
+      env:
+        RELEASE: ${{ inputs.release }}
+        CGO_ENABLED: 1
+
+    # upload artifacts
+    - name: "Upload artifact: eth2-val-tools_windows_amd64"
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        path: ./bin/*
+        name: eth2-val-tools_windows_amd64
+        if-no-files-found: error
+
+  build_darwin_arm64_binary:
+    name: Build macos/arm64 binary
+    runs-on: macos-26
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ inputs.ref }} # DO NOT REMOVE — builds exact branch HEAD, not the PR/base merge. See `ref` input def.
+
+    # setup global dependencies
+    - name: Set up go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: go.mod
+
+    # setup project dependencies
+    - name: Get dependencies
+      run: |
+        go mod download
+
+    # build binaries
+    - name: Build macos arm64 binary
+      shell: bash
+      run: |
+        make build ${RELEASE:+VERSION=$RELEASE}
+      env:
+        RELEASE: ${{ inputs.release }}
+        CGO_ENABLED: 1
+
+    # upload artifacts
+    - name: "Upload artifact: eth2-val-tools_darwin_arm64"
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        path: ./bin/*
+        name: eth2-val-tools_darwin_arm64
+        if-no-files-found: error
+
+  build_amd64_docker_image:
+    name: Build amd64 docker image
+    needs: [build_linux_amd64_binary]
+    if: ${{ inputs.docker }}
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ inputs.ref }} # DO NOT REMOVE — builds exact branch HEAD, not the PR/base merge. See `ref` input def.
+
+    # prepare docker
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+    - name: Login to GitHub Container Registry
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+
+    # download build artifacts
+    # The build context is a directory of its own that holds nothing but bin/: the
+    # .dockerignore of the repository excludes bin (for the from-source Dockerfile).
+    - name: Download build artifacts
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        artifact-ids: ${{ needs.build_linux_amd64_binary.outputs.artifact_id }}
+        merge-multiple: true
+        path: ${{ runner.temp }}/image/bin
+
+    # prepare environment
+    - name: Prepare build environment
+      run: |
+        chmod +x "$RUNNER_TEMP"/image/bin/*
+        ls -lach "$RUNNER_TEMP/image/bin"
+
+    # build amd64 image
+    # Pushed by digest only: the multiarch job tags the index.
+    - name: Build and push amd64 docker image
+      id: push
+      env:
+        REPOSITORY: ${{ inputs.docker_repository }}
+      run: |
+        docker buildx build "$RUNNER_TEMP/image" --file Dockerfile-stub --platform=linux/amd64 \
+          --output "type=image,name=$REPOSITORY,push-by-digest=true,name-canonical=true,push=true" \
+          --metadata-file "$RUNNER_TEMP/build.json"
+        digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/build.json")
+        echo "digest=$digest" >> "$GITHUB_OUTPUT"
+    - name: Attest amd64 docker image
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      with:
+        subject-name: ${{ inputs.docker_repository }}
+        subject-digest: ${{ steps.push.outputs.digest }}
+        push-to-registry: true
+
+  build_arm64_docker_image:
+    name: Build arm64 docker image
+    needs: [build_linux_arm64_binary]
+    if: ${{ inputs.docker }}
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ inputs.ref }} # DO NOT REMOVE — builds exact branch HEAD, not the PR/base merge. See `ref` input def.
+
+    # prepare docker
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+    - name: Login to GitHub Container Registry
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+
+    # download build artifacts
+    # The build context is a directory of its own that holds nothing but bin/: the
+    # .dockerignore of the repository excludes bin (for the from-source Dockerfile).
+    - name: Download build artifacts
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        artifact-ids: ${{ needs.build_linux_arm64_binary.outputs.artifact_id }}
+        merge-multiple: true
+        path: ${{ runner.temp }}/image/bin
+
+    # prepare environment
+    - name: Prepare build environment
+      run: |
+        chmod +x "$RUNNER_TEMP"/image/bin/*
+        ls -lach "$RUNNER_TEMP/image/bin"
+
+    # build arm64 image
+    # Pushed by digest only: the multiarch job tags the index.
+    - name: Build and push arm64 docker image
+      id: push
+      env:
+        REPOSITORY: ${{ inputs.docker_repository }}
+      run: |
+        docker buildx build "$RUNNER_TEMP/image" --file Dockerfile-stub --platform=linux/arm64 \
+          --output "type=image,name=$REPOSITORY,push-by-digest=true,name-canonical=true,push=true" \
+          --metadata-file "$RUNNER_TEMP/build.json"
+        digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/build.json")
+        echo "digest=$digest" >> "$GITHUB_OUTPUT"
+    - name: Attest arm64 docker image
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      with:
+        subject-name: ${{ inputs.docker_repository }}
+        subject-digest: ${{ steps.push.outputs.digest }}
+        push-to-registry: true
+
+  build_multiarch_image:
+    name: Build multiarch docker image
+    needs: [build_amd64_docker_image, build_arm64_docker_image]
+    if: ${{ inputs.docker }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ inputs.ref }} # DO NOT REMOVE — builds exact branch HEAD, not the PR/base merge. See `ref` input def.
+    - name: Get build version
+      id: vars
+      run: echo "sha_short=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+
+    # prepare docker
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+    - name: Login to GitHub Container Registry
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+
+    # build multiarch image
+    # One index of both platform images, tagged <prefix>-<sha> and with the additional tags.
+    - name: Build multiarch docker manifest
+      id: manifest
+      env:
+        REPOSITORY: ${{ inputs.docker_repository }}
+        TAGS: ${{ inputs.docker_tag_prefix }}-${{ steps.vars.outputs.sha_short }} ${{ inputs.additional_tags }}
+        AMD64_DIGEST: ${{ needs.build_amd64_docker_image.outputs.digest }}
+        ARM64_DIGEST: ${{ needs.build_arm64_docker_image.outputs.digest }}
+      run: |
+        args=()
+        for tag in $TAGS; do args+=(-t "$REPOSITORY:$tag"); done
+        docker buildx imagetools create --metadata-file "$RUNNER_TEMP/manifest.json" "${args[@]}" \
+          "$REPOSITORY@$AMD64_DIGEST" \
+          "$REPOSITORY@$ARM64_DIGEST"
+        digest=$(jq -er '."containerimage.descriptor".digest' "$RUNNER_TEMP/manifest.json")
+        echo "digest=$digest" >> "$GITHUB_OUTPUT"
+    - name: Attest multiarch docker manifest
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      with:
+        subject-name: ${{ inputs.docker_repository }}
+        subject-digest: ${{ steps.manifest.outputs.digest }}
+        push-to-registry: true
