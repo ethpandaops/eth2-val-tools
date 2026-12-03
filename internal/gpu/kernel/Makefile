@@ -27,8 +27,11 @@ NVCC_FLAGS ?= -O3
 OUT_DIR    ?= fatbin
 DOCKER     ?= docker
 
+# Extra 'docker build' flags, CI passes its layer cache here (--cache-from / --cache-to).
+DOCKER_BUILD_FLAGS ?=
+
 # nvcc output can depend on the host architecture, so the container always runs as amd64.
-DOCKER_BUILD := $(DOCKER) build --platform linux/amd64
+DOCKER_BUILD := $(DOCKER) build --platform linux/amd64 $(DOCKER_BUILD_FLAGS)
 
 SOURCES := platform.h vrf.h vrf.cu
 FATBIN  := $(OUT_DIR)/vrf.fatbin.gz
@@ -85,9 +88,10 @@ docker:
 	$(DOCKER_BUILD) --target fatbin --output type=local,dest=fatbin .
 	@ls -l $(FATBIN) $(SUMFILE)
 
-# Run 'make check' in the pinned container: the build fails when the files differ.
+# Run 'make check' in the pinned container: the build fails when the files differ. Nothing
+# is exported, the toolchain only stays in the build cache.
 docker-check:
-	$(DOCKER_BUILD) --target check --progress=plain .
+	$(DOCKER_BUILD) --target check --output type=cacheonly --progress=plain .
 
 clean:
 	rm -f fatbin/vrf.fatbin fatbin/vrf.fatbin.gz fatbin/SOURCE.sha256
