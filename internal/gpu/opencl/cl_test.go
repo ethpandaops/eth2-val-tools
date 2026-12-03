@@ -4,15 +4,23 @@ package opencl
 
 import (
 	"errors"
+	"os"
 	"reflect"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-// testLibrary returns the bound OpenCL library, or skips the test without one.
+// testLibrary returns the bound OpenCL library, or skips the test without one. On macOS
+// the backend is off unless EnvDarwin is set, and so are the tests against the library:
+// Apple's deprecated OpenCL does not behave like a conformant one on every machine.
 func testLibrary(t *testing.T) *clLib {
 	t.Helper()
+
+	if !darwinEnabled(runtime.GOOS, os.Getenv) {
+		t.Skipf("opencl is disabled on macOS (%s=1 enables it)", EnvDarwin)
+	}
 
 	lib, err := loadCL()
 	if err != nil {
