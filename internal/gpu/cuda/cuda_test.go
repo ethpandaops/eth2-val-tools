@@ -242,6 +242,57 @@ func TestDefaultSubtreeHeight(t *testing.T) {
 	}
 }
 
+func TestSubtreePaths(t *testing.T) {
+	// Exercise every subtree kernel path against the CPU reference:
+	// - subh 1..8 with subtrees >= 256 (count/part >= 32, base != 0) hits subtree_16t
+	//   on Volta+ GPUs with enough opt-in shared memory;
+	// - small subtrees (count/part < 32) hits subtree_1 / subtree_smem;
+	// - subh > 8 hits the generic subtree fallback.
+	cases := []struct {
+		name  string
+		subh  int
+		depth int
+	}{
+		{"subh1_small", 1, 5},
+		{"subh1_16t_32perpart", 1, 9},
+		{"subh2_16t_64perpart", 2, 11},
+		{"subh3_16t_128perpart", 3, 13},
+		{"subh4_16t_32perpart", 4, 12},
+		{"subh5_16t_32perpart", 5, 13},
+		{"subh6_small_smem", 6, 9},
+		{"subh6_16t_32perpart", 6, 14},
+		{"subh7_16t_32perpart", 7, 15},
+		{"subh8_16t_32perpart", 8, 16},
+		{"subh9_generic", 9, 13},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			worker := openWorker(t, tc.subh)
+			requireState(t, worker, testSeed("subtree paths "+tc.name), tc.depth)
+		})
+	}
+
+	// Verify arbitrary non-zero bits across all 7 prefix lanes (including upper pre[5]/pre[6])
+	// by comparing subtree_16t (subh=6, 256 subtrees = 8 parts x 32) against the generic
+	// fallback kernel (subh=9) on the same depth-14 tree root.
+	t.Run("arbitrary_prefix_16t", func(t *testing.T) {
+		prefix := [7]uint64{
+			0x0123456789abcdef, 0xfedcba9876543210, 0x1122334455667788,
+			0x99aabbccddeeff00, 0xdeadbeefcafebabe, 0xa5a5a5a55a5a5a5a,
+			0x0f0f0f0ff0f0f0f0,
+		}
+		job := gpu.TreeJob{Prefix: prefix, Depth: 14}
+
+		got16t, err := openWorker(t, 6).HashTree(t.Context(), job)
+		require.NoError(t, err)
+
+		gotGeneric, err := openWorker(t, 9).HashTree(t.Context(), job)
+		require.NoError(t, err)
+		require.Equal(t, gotGeneric.Root, got16t.Root)
+	})
+}
+
 func TestTwoWorkersOnOneDevice(t *testing.T) {
 	const (
 		depth  = 14

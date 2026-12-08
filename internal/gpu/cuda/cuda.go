@@ -35,14 +35,34 @@ const (
 	vendor = "NVIDIA"
 	// blockSize is the thread block size of the generic subtree and reduce kernels.
 	blockSize = 256
-	// smemBlockSize is the thread block size of subtree_smem and subtree_1.
+	// smemBlockSize is the thread block size of subtree_smem, subtree_1 and subtree_16t.
 	smemBlockSize = 128
+	// bitSlicedSubtreesPerBlock is the number of subtrees per block of subtree_16t
+	// (8 half-warps x 32 subtrees/half-warp).
+	bitSlicedSubtreesPerBlock = 256
+	// bitSlicedGroupSize is the number of subtrees processed together by one half-warp.
+	bitSlicedGroupSize = 32
+	// bitSlicedSmemPerLevel is the dynamic shared memory per subtree level for subtree_16t
+	// (16 u32 words/thread x 128 threads x 4 bytes).
+	bitSlicedSmemPerLevel = 16 * smemBlockSize * 4
 	// topGatherBlockSize is the thread block size of reduce_top_gather.
 	topGatherBlockSize = 512
 	// maxTopGatherLevels is the maximum number of top levels reduced inside shared memory.
 	maxTopGatherLevels = 10
-	// maxSmemSubtreeHeight is the highest subtree height handled by subtree_smem (<= 32 KiB smem).
+	// maxSmemSubtreeHeight is the highest subtree height handled by subtree_16t / subtree_smem.
 	maxSmemSubtreeHeight = 8
+	// cuDeviceAttrComputeCapabilityMajor is CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR.
+	cuDeviceAttrComputeCapabilityMajor = 75
+	// cuDeviceAttrMaxSharedMemoryPerBlockOptin is CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN.
+	cuDeviceAttrMaxSharedMemoryPerBlockOptin = 97
+	// cuFuncAttrSharedSizeBytes is CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES.
+	cuFuncAttrSharedSizeBytes = 1
+	// cuFuncAttrMaxDynamicSharedSizeBytes is CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES.
+	cuFuncAttrMaxDynamicSharedSizeBytes = 8
+	// cuFuncAttrPreferredSharedMemCarveout is CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT.
+	cuFuncAttrPreferredSharedMemCarveout = 9
+	// cuSharedMemCarveoutMaxShared requests the maximum shared memory carveout (100%).
+	cuSharedMemCarveoutMaxShared = 100
 	// nodeSize is the size of a tree node in bytes: 4 keccak lanes.
 	nodeSize = 32
 	// nodeLanes is the number of 64-bit lanes of a tree node.
@@ -472,6 +492,7 @@ type session struct {
 	subtree         uintptr // CUfunction
 	subtreeSmem     uintptr // CUfunction
 	subtree1        uintptr // CUfunction
+	subtree16t      uintptr // CUfunction
 	reduce          uintptr // CUfunction
 	reduceTopGather uintptr // CUfunction
 	prefix          uint64  // CUdeviceptr of the 56-byte prefix (generic fallback)
@@ -529,6 +550,9 @@ func (s *session) open() error {
 	// Optional optimized subtree entry points; fall back cleanly to subtree if absent.
 	_ = s.drv.cuModuleGetFunction(&s.subtreeSmem, s.module, "subtree_smem")
 	_ = s.drv.cuModuleGetFunction(&s.subtree1, s.module, "subtree_1")
+	_ = s.drv.cuModuleGetFunction(&s.subtree16t, s.module, "subtree_16t")
+
+	s.configureBitSliced()
 
 	if rc := s.drv.cuMemAlloc(&s.prefix, prefixSize); rc != cuSuccess {
 		return s.drv.wrap("cuMemAlloc_v2", rc)
@@ -541,6 +565,49 @@ func (s *session) open() error {
 	s.args.bind()
 
 	return nil
+}
+
+// configureBitSliced opts subtree_16t into the dynamic shared memory required by
+// s.subtreeHeight on Volta+ (sm_70+) devices. If the device lacks compute capability
+// 7.0+ or sufficient opt-in shared memory, s.subtree16t is cleared so launchSubtrees
+// falls back cleanly to subtree_smem / subtree_1.
+func (s *session) configureBitSliced() {
+	if s.subtree16t == 0 || s.subtreeHeight < 1 || s.subtreeHeight > maxSmemSubtreeHeight {
+		s.subtree16t = 0
+
+		return
+	}
+
+	var ccMajor, optinSmem, staticSmem int32
+	if s.drv.cuDeviceGetAttribute(&ccMajor, cuDeviceAttrComputeCapabilityMajor, s.handle) != cuSuccess ||
+		ccMajor < 7 {
+		s.subtree16t = 0
+
+		return
+	}
+
+	if s.drv.cuDeviceGetAttribute(&optinSmem, cuDeviceAttrMaxSharedMemoryPerBlockOptin, s.handle) != cuSuccess ||
+		s.drv.cuFuncGetAttribute(&staticSmem, cuFuncAttrSharedSizeBytes, s.subtree16t) != cuSuccess {
+		s.subtree16t = 0
+
+		return
+	}
+
+	dynSmem := int32(s.subtreeHeight * bitSlicedSmemPerLevel)
+	if dynSmem+staticSmem > optinSmem {
+		s.subtree16t = 0
+
+		return
+	}
+
+	if s.drv.cuFuncSetAttribute(s.subtree16t, cuFuncAttrMaxDynamicSharedSizeBytes, dynSmem) != cuSuccess {
+		s.subtree16t = 0
+
+		return
+	}
+
+	// Best-effort carveout hint to maximize concurrent blocks/SM on Volta+/Ampere/Hopper/Blackwell.
+	_ = s.drv.cuFuncSetAttribute(s.subtree16t, cuFuncAttrPreferredSharedMemCarveout, cuSharedMemCarveoutMaxShared)
 }
 
 // close releases everything open acquired and hashTree allocated. It runs on the
@@ -574,7 +641,7 @@ func (s *session) close() error {
 		}
 
 		s.module, s.subtree, s.reduce = 0, 0, 0
-		s.subtreeSmem, s.subtree1, s.reduceTopGather = 0, 0, 0
+		s.subtreeSmem, s.subtree1, s.subtree16t, s.reduceTopGather = 0, 0, 0, 0
 	}
 
 	if s.stream != 0 {
@@ -741,17 +808,27 @@ func (s *session) launchSubtrees(
 
 	var fn uintptr
 	var bs uint32
+	var grid uint32
 	var smem uint32
 	var params *unsafe.Pointer
 
 	switch {
+	case subh >= 1 && subh <= maxSmemSubtreeHeight && s.subtree16t != 0 &&
+		s.args.count >= bitSlicedGroupSize && s.args.count%bitSlicedGroupSize == 0:
+		fn = s.subtree16t
+		bs = smemBlockSize
+		grid = (s.args.count + bitSlicedSubtreesPerBlock - 1) / bitSlicedSubtreesPerBlock
+		smem = uint32(subh) * bitSlicedSmemPerLevel
+		params = &s.args.subtreeSmem[0]
 	case subh == 1 && s.subtree1 != 0:
 		fn = s.subtree1
 		bs = smemBlockSize
+		grid = (s.args.count + bs - 1) / bs
 		params = &s.args.subtree1[0]
 	case subh >= 2 && subh <= maxSmemSubtreeHeight && s.subtreeSmem != 0:
 		fn = s.subtreeSmem
 		bs = smemBlockSize
+		grid = (s.args.count + bs - 1) / bs
 		smem = uint32(subh) * nodeSize * smemBlockSize
 		params = &s.args.subtreeSmem[0]
 	default:
@@ -761,6 +838,7 @@ func (s *session) launchSubtrees(
 		s.args.prefix = s.prefix
 		fn = s.subtree
 		bs = blockSize
+		grid = (s.args.count + bs - 1) / bs
 		params = &s.args.subtree[0]
 	}
 
@@ -771,7 +849,6 @@ func (s *session) launchSubtrees(
 		}
 
 		s.args.base = uint32(part) * s.args.count
-		grid := (s.args.count + bs - 1) / bs
 
 		if rc := s.drv.cuLaunchKernel(fn, grid, 1, 1, bs, 1, 1, smem, s.stream, params, nil); rc != cuSuccess {
 			_ = s.drv.cuStreamSynchronize(s.stream)

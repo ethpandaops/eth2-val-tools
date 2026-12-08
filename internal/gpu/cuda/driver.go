@@ -30,12 +30,15 @@ type driver struct {
 	cuDeviceGet               func(device *int32, ordinal int32) cuResult
 	cuDeviceGetName           func(name *byte, length int32, device int32) cuResult
 	cuDeviceTotalMem          func(bytes *uintptr, device int32) cuResult
+	cuDeviceGetAttribute      func(value *int32, attrib int32, device int32) cuResult
 	cuDevicePrimaryCtxRetain  func(context *uintptr, device int32) cuResult
 	cuDevicePrimaryCtxRelease func(device int32) cuResult
 	cuCtxSetCurrent           func(context uintptr) cuResult
 	cuModuleLoadData          func(module *uintptr, image *byte) cuResult
 	cuModuleUnload            func(module uintptr) cuResult
 	cuModuleGetFunction       func(function *uintptr, module uintptr, name string) cuResult
+	cuFuncGetAttribute        func(value *int32, attrib int32, function uintptr) cuResult
+	cuFuncSetAttribute        func(function uintptr, attrib int32, value int32) cuResult
 	cuMemAlloc                func(pointer *uint64, size uintptr) cuResult
 	cuMemFree                 func(pointer uint64) cuResult
 	cuStreamCreate            func(stream *uintptr, flags uint32) cuResult
@@ -63,12 +66,15 @@ func (d *driver) symbols() []symbol {
 		{&d.cuDeviceGet, "cuDeviceGet"},
 		{&d.cuDeviceGetName, "cuDeviceGetName"},
 		{&d.cuDeviceTotalMem, "cuDeviceTotalMem_v2"},
+		{&d.cuDeviceGetAttribute, "cuDeviceGetAttribute"},
 		{&d.cuDevicePrimaryCtxRetain, "cuDevicePrimaryCtxRetain"},
 		{&d.cuDevicePrimaryCtxRelease, "cuDevicePrimaryCtxRelease_v2"},
 		{&d.cuCtxSetCurrent, "cuCtxSetCurrent"},
 		{&d.cuModuleLoadData, "cuModuleLoadData"},
 		{&d.cuModuleUnload, "cuModuleUnload"},
 		{&d.cuModuleGetFunction, "cuModuleGetFunction"},
+		{&d.cuFuncGetAttribute, "cuFuncGetAttribute"},
+		{&d.cuFuncSetAttribute, "cuFuncSetAttribute"},
 		{&d.cuMemAlloc, "cuMemAlloc_v2"},
 		{&d.cuMemFree, "cuMemFree_v2"},
 		{&d.cuStreamCreate, "cuStreamCreate"},
