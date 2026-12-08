@@ -22,7 +22,7 @@
 # Archs the installed nvcc does not know are dropped (CUDA 13 no longer has sm_50 .. sm_70),
 # so a build with another toolkit differs from the committed one and fails 'make check'.
 NVCC       ?= nvcc
-CUDA_ARCHS ?= 50 52 60 61 70 75 80 86 89 90 100 120
+CUDA_ARCHS ?= 50 52 60 61 70 75 80 86 89 90 100 103 120
 NVCC_FLAGS ?= -O3
 OUT_DIR    ?= fatbin
 DOCKER     ?= docker
