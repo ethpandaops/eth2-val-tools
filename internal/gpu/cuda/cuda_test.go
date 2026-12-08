@@ -243,10 +243,13 @@ func TestDefaultSubtreeHeight(t *testing.T) {
 }
 
 func TestSubtreePaths(t *testing.T) {
-	// Exercise every subtree kernel path against the CPU reference:
-	// - subh 1..8 with subtrees >= 256 (count/part >= 32, base != 0) hits subtree_16t
-	//   on Volta+ GPUs with enough opt-in shared memory;
-	// - small subtrees (count/part < 32) hits subtree_1 / subtree_smem;
+	// Exercise every subtree and reduction kernel path against the CPU reference:
+	// - subh 1..6 with depth >= subh + 5 hits 8T-MC (subtree_8t_megachunk +
+	//   reduce_8t_bitsliced + reduce_8t_bitsliced_final) on Volta+ GPUs with enough
+	//   opt-in shared memory, covering r_lvl == 0, single-warp final, multi-pass
+	//   bit-sliced reduction, and multi-part base_m != 0;
+	// - subh 7..8 with subtrees >= 256 (count/part >= 32, base != 0) hits subtree_16t (16T-r2);
+	// - small trees (depth < subh + 5, count/part < 32) hit subtree_1 / subtree_smem;
 	// - subh > 8 hits the generic subtree fallback.
 	cases := []struct {
 		name  string
@@ -254,13 +257,18 @@ func TestSubtreePaths(t *testing.T) {
 		depth int
 	}{
 		{"subh1_small", 1, 5},
-		{"subh1_16t_32perpart", 1, 9},
-		{"subh2_16t_64perpart", 2, 11},
-		{"subh3_16t_128perpart", 3, 13},
-		{"subh4_16t_32perpart", 4, 12},
-		{"subh5_16t_32perpart", 5, 13},
+		{"subh1_mc_top5_rlvl0", 1, 6},
+		{"subh1_mc_top6_rlvl1", 1, 7},
+		{"subh1_mc_top8_base", 1, 9},
+		{"subh2_mc_top10_rlvl5", 2, 12},
+		{"subh2_mc_top11_multipass", 2, 13},
+		{"subh3_mc_top12_multipass", 3, 15},
+		{"subh4_mc_top8_base", 4, 12},
+		{"subh5_mc_top8_base", 5, 13},
 		{"subh6_small_smem", 6, 9},
-		{"subh6_16t_32perpart", 6, 14},
+		{"subh6_mc_top5_rlvl0", 6, 11},
+		{"subh6_mc_top8_base", 6, 14},
+		{"subh6_mc_top11_multipass", 6, 17},
 		{"subh7_16t_32perpart", 7, 15},
 		{"subh8_16t_32perpart", 8, 16},
 		{"subh9_generic", 9, 13},
@@ -274,22 +282,41 @@ func TestSubtreePaths(t *testing.T) {
 	}
 
 	// Verify arbitrary non-zero bits across all 7 prefix lanes (including upper pre[5]/pre[6])
-	// by comparing subtree_16t (subh=6, 256 subtrees = 8 parts x 32) against the generic
-	// fallback kernel (subh=9) on the same depth-14 tree root.
-	t.Run("arbitrary_prefix_16t", func(t *testing.T) {
+	// by comparing 8T-MC (subh=6, multi-part & multi-pass) and 16T-r2 (subh=7, 8 parts x 32)
+	// against the generic fallback kernel (subh=9) on the same tree root and shared upper siblings.
+	t.Run("arbitrary_prefix_bitsliced", func(t *testing.T) {
 		prefix := [7]uint64{
 			0x0123456789abcdef, 0xfedcba9876543210, 0x1122334455667788,
 			0x99aabbccddeeff00, 0xdeadbeefcafebabe, 0xa5a5a5a55a5a5a5a,
 			0x0f0f0f0ff0f0f0f0,
 		}
-		job := gpu.TreeJob{Prefix: prefix, Depth: 14}
+		job := gpu.TreeJob{Prefix: prefix, Depth: 15}
 
-		got16t, err := openWorker(t, 6).HashTree(t.Context(), job)
+		got8tMC, err := openWorker(t, 6).HashTree(t.Context(), job)
+		require.NoError(t, err)
+
+		got16t, err := openWorker(t, 7).HashTree(t.Context(), job)
 		require.NoError(t, err)
 
 		gotGeneric, err := openWorker(t, 9).HashTree(t.Context(), job)
 		require.NoError(t, err)
+
+		require.Equal(t, gotGeneric.Root, got8tMC.Root)
 		require.Equal(t, gotGeneric.Root, got16t.Root)
+		// Siblings at levels 9..14 (indices 3..8 for subh=6, 2..7 for subh=7, 0..5 for subh=9)
+		// must match bit-for-bit across all three kernel tiers.
+		require.Equal(t, gotGeneric.Siblings, got8tMC.Siblings[3:])
+		require.Equal(t, gotGeneric.Siblings, got16t.Siblings[2:])
+
+		// Also check multi-pass 8T-MC (top=11 -> 5 + 1 bit-sliced passes + top-5) on arbitrary prefix.
+		deepJob := gpu.TreeJob{Prefix: prefix, Depth: 17}
+		gotDeepMC, err := openWorker(t, 6).HashTree(t.Context(), deepJob)
+		require.NoError(t, err)
+
+		gotDeepGeneric, err := openWorker(t, 9).HashTree(t.Context(), deepJob)
+		require.NoError(t, err)
+		require.Equal(t, gotDeepGeneric.Root, gotDeepMC.Root)
+		require.Equal(t, gotDeepGeneric.Siblings, gotDeepMC.Siblings[3:])
 	})
 }
 

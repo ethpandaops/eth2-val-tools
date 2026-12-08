@@ -45,6 +45,26 @@ const (
 	// bitSlicedSmemPerLevel is the dynamic shared memory per subtree level for subtree_16t
 	// (16 u32 words/thread x 128 threads x 4 bytes).
 	bitSlicedSmemPerLevel = 16 * smemBlockSize * 4
+	// megachunkBlockSize is the thread block size of subtree_8t_megachunk and reduce_8t_bitsliced.
+	megachunkBlockSize = 128
+	// megachunkFinalBlockSize is the thread block size of reduce_8t_bitsliced_final (one warp).
+	megachunkFinalBlockSize = 32
+	// megachunkGroupsPerBlock is the number of 8-thread quarter-warps per 128-thread block.
+	megachunkGroupsPerBlock = megachunkBlockSize / 8
+	// megachunkSmemPerLevel is the dynamic shared memory per level for 128-thread 8T kernels
+	// (32 u32 words/thread x 128 threads x 4 bytes = 16 KiB).
+	megachunkSmemPerLevel = 32 * megachunkBlockSize * 4
+	// megachunkFinalSmemPerLevel is the dynamic shared memory per level for reduce_8t_bitsliced_final
+	// (32 u32 words/thread x 32 threads x 4 bytes = 4 KiB).
+	megachunkFinalSmemPerLevel = 32 * megachunkFinalBlockSize * 4
+	// maxMegachunkSubtreeHeight is the highest subtree height handled by subtree_8t_megachunk;
+	// heights 7..8 use subtree_16t to preserve multi-block occupancy.
+	maxMegachunkSubtreeHeight = 6
+	// minMegachunkTopLevels is the minimum number of levels above subtrees for 8T-MC
+	// (32 mega-chunks = 2^5).
+	minMegachunkTopLevels = 5
+	// maxMegachunkReduceLevels is the maximum number of levels reduced per reduce_8t_bitsliced pass.
+	maxMegachunkReduceLevels = 5
 	// topGatherBlockSize is the thread block size of reduce_top_gather.
 	topGatherBlockSize = 512
 	// maxTopGatherLevels is the maximum number of top levels reduced inside shared memory.
@@ -417,10 +437,25 @@ type launchArgs struct {
 	height  uint32
 	subtree [5]unsafe.Pointer
 
-	// subtree_smem(sp, out, base, count, subh) / subtree_1(sp, out, base, count)
+	// subtree_smem(sp, out, base, count, subh) / subtree_1(sp, out, base, count) /
+	// subtree_16t(sp, out, base, count, subh) /
+	// subtree_8t_megachunk(sp, out_bs, base_m, count_m, subh, mc_shift)
 	sp          secretPre
+	mcShift     uint32
 	subtreeSmem [5]unsafe.Pointer
 	subtree1    [4]unsafe.Pointer
+	subtree8t   [6]unsafe.Pointer
+
+	// reduce_8t_bitsliced(in_bs, out_bs, result_buf, out_m, level_base, r_lvl) /
+	// reduce_8t_bitsliced_final(in_bs, result_buf, level_base, r_lvl)
+	bsIn          uint64
+	bsOut         uint64
+	bsResult      uint64
+	bsOutM        uint32
+	bsLevelBase   uint32
+	bsRLvl        uint32
+	reduce8t      [6]unsafe.Pointer
+	reduce8tFinal [4]unsafe.Pointer
 
 	// reduce(in, out, count)
 	in     uint64
@@ -462,6 +497,28 @@ func (a *launchArgs) bind() {
 		unsafe.Pointer(&a.base),
 		unsafe.Pointer(&a.count),
 	}
+	a.subtree8t = [6]unsafe.Pointer{
+		unsafe.Pointer(&a.sp),
+		unsafe.Pointer(&a.nodes),
+		unsafe.Pointer(&a.base),
+		unsafe.Pointer(&a.count),
+		unsafe.Pointer(&a.height),
+		unsafe.Pointer(&a.mcShift),
+	}
+	a.reduce8t = [6]unsafe.Pointer{
+		unsafe.Pointer(&a.bsIn),
+		unsafe.Pointer(&a.bsOut),
+		unsafe.Pointer(&a.bsResult),
+		unsafe.Pointer(&a.bsOutM),
+		unsafe.Pointer(&a.bsLevelBase),
+		unsafe.Pointer(&a.bsRLvl),
+	}
+	a.reduce8tFinal = [4]unsafe.Pointer{
+		unsafe.Pointer(&a.bsIn),
+		unsafe.Pointer(&a.bsResult),
+		unsafe.Pointer(&a.bsLevelBase),
+		unsafe.Pointer(&a.bsRLvl),
+	}
 	a.reduce = [3]unsafe.Pointer{
 		unsafe.Pointer(&a.in),
 		unsafe.Pointer(&a.out),
@@ -486,19 +543,23 @@ type session struct {
 	handle        int32
 	subtreeHeight int
 
-	retained        bool    // the primary context of the device is retained
-	stream          uintptr // CUstream (non-blocking)
-	module          uintptr // CUmodule
-	subtree         uintptr // CUfunction
-	subtreeSmem     uintptr // CUfunction
-	subtree1        uintptr // CUfunction
-	subtree16t      uintptr // CUfunction
-	reduce          uintptr // CUfunction
-	reduceTopGather uintptr // CUfunction
-	prefix          uint64  // CUdeviceptr of the 56-byte prefix (generic fallback)
-	resultBuf       uint64  // CUdeviceptr of contiguous gathered result nodes
-	nodes           uint64  // CUdeviceptr of the node buffer
-	nodesSize       uint64  // bytes, 0 when there is none
+	retained          bool    // the primary context of the device is retained
+	stream            uintptr // CUstream (non-blocking)
+	module            uintptr // CUmodule
+	subtree           uintptr // CUfunction
+	subtreeSmem       uintptr // CUfunction
+	subtree1          uintptr // CUfunction
+	subtree16t        uintptr // CUfunction
+	subtree8tMC       uintptr // CUfunction
+	reduce8tBS        uintptr // CUfunction
+	reduce8tBSFinal   uintptr // CUfunction
+	reduce8tMaxLevels int     // max levels/pass (1..5) for reduce_8t_bitsliced
+	reduce            uintptr // CUfunction
+	reduceTopGather   uintptr // CUfunction
+	prefix            uint64  // CUdeviceptr of the 56-byte prefix (generic fallback)
+	resultBuf         uint64  // CUdeviceptr of contiguous gathered result nodes
+	nodes             uint64  // CUdeviceptr of the node buffer
+	nodesSize         uint64  // bytes, 0 when there is none
 
 	args        launchArgs
 	resultLanes [maxResultNodes * nodeLanes]uint64
@@ -551,6 +612,9 @@ func (s *session) open() error {
 	_ = s.drv.cuModuleGetFunction(&s.subtreeSmem, s.module, "subtree_smem")
 	_ = s.drv.cuModuleGetFunction(&s.subtree1, s.module, "subtree_1")
 	_ = s.drv.cuModuleGetFunction(&s.subtree16t, s.module, "subtree_16t")
+	_ = s.drv.cuModuleGetFunction(&s.subtree8tMC, s.module, "subtree_8t_megachunk")
+	_ = s.drv.cuModuleGetFunction(&s.reduce8tBS, s.module, "reduce_8t_bitsliced")
+	_ = s.drv.cuModuleGetFunction(&s.reduce8tBSFinal, s.module, "reduce_8t_bitsliced_final")
 
 	s.configureBitSliced()
 
@@ -567,47 +631,96 @@ func (s *session) open() error {
 	return nil
 }
 
-// configureBitSliced opts subtree_16t into the dynamic shared memory required by
-// s.subtreeHeight on Volta+ (sm_70+) devices. If the device lacks compute capability
-// 7.0+ or sufficient opt-in shared memory, s.subtree16t is cleared so launchSubtrees
-// falls back cleanly to subtree_smem / subtree_1.
+// configureBitSliced opts subtree_16t and the 8T mega-chunk pipeline (subtree_8t_megachunk,
+// reduce_8t_bitsliced, reduce_8t_bitsliced_final) into the dynamic shared memory required by
+// s.subtreeHeight on Volta+ (sm_70+) devices. Any tier whose shared-memory requirement
+// exceeds CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN is cleared so hashTree falls
+// back cleanly to the next tier (8T-MC -> 16T-r2 -> subtree_smem / subtree_1 -> subtree).
 func (s *session) configureBitSliced() {
+	clearMegachunk := func() {
+		s.subtree8tMC, s.reduce8tBS, s.reduce8tBSFinal, s.reduce8tMaxLevels = 0, 0, 0, 0
+	}
+
+	var ccMajor, optinSmem int32
+	if s.drv.cuDeviceGetAttribute(&ccMajor, cuDeviceAttrComputeCapabilityMajor, s.handle) != cuSuccess ||
+		ccMajor < 7 ||
+		s.drv.cuDeviceGetAttribute(&optinSmem, cuDeviceAttrMaxSharedMemoryPerBlockOptin, s.handle) != cuSuccess {
+		s.subtree16t = 0
+		clearMegachunk()
+
+		return
+	}
+
+	// Configure 16T half-warp fallback / subh 7..8 tier.
 	if s.subtree16t == 0 || s.subtreeHeight < 1 || s.subtreeHeight > maxSmemSubtreeHeight {
 		s.subtree16t = 0
+	} else {
+		var staticSmem int32
+		dynSmem := int32(s.subtreeHeight * bitSlicedSmemPerLevel)
+		if s.drv.cuFuncGetAttribute(&staticSmem, cuFuncAttrSharedSizeBytes, s.subtree16t) != cuSuccess ||
+			dynSmem+staticSmem > optinSmem ||
+			s.drv.cuFuncSetAttribute(s.subtree16t, cuFuncAttrMaxDynamicSharedSizeBytes, dynSmem) != cuSuccess {
+			s.subtree16t = 0
+		} else {
+			_ = s.drv.cuFuncSetAttribute(s.subtree16t, cuFuncAttrPreferredSharedMemCarveout, cuSharedMemCarveoutMaxShared)
+		}
+	}
+
+	// Configure 8T quarter-warp zero-transpose mega-chunk tier (subh in 1..6).
+	if s.subtree8tMC == 0 || s.reduce8tBS == 0 || s.reduce8tBSFinal == 0 ||
+		s.subtreeHeight < 1 || s.subtreeHeight > maxMegachunkSubtreeHeight {
+		clearMegachunk()
 
 		return
 	}
 
-	var ccMajor, optinSmem, staticSmem int32
-	if s.drv.cuDeviceGetAttribute(&ccMajor, cuDeviceAttrComputeCapabilityMajor, s.handle) != cuSuccess ||
-		ccMajor < 7 {
-		s.subtree16t = 0
+	var mcStatic, redStatic, finalStatic int32
+	mcDyn := int32(s.subtreeHeight * megachunkSmemPerLevel)
+	if s.drv.cuFuncGetAttribute(&mcStatic, cuFuncAttrSharedSizeBytes, s.subtree8tMC) != cuSuccess ||
+		mcDyn+mcStatic > optinSmem ||
+		s.drv.cuFuncSetAttribute(s.subtree8tMC, cuFuncAttrMaxDynamicSharedSizeBytes, mcDyn) != cuSuccess {
+		clearMegachunk()
 
 		return
 	}
 
-	if s.drv.cuDeviceGetAttribute(&optinSmem, cuDeviceAttrMaxSharedMemoryPerBlockOptin, s.handle) != cuSuccess ||
-		s.drv.cuFuncGetAttribute(&staticSmem, cuFuncAttrSharedSizeBytes, s.subtree16t) != cuSuccess {
-		s.subtree16t = 0
+	if s.drv.cuFuncGetAttribute(&redStatic, cuFuncAttrSharedSizeBytes, s.reduce8tBS) != cuSuccess {
+		clearMegachunk()
 
 		return
 	}
 
-	dynSmem := int32(s.subtreeHeight * bitSlicedSmemPerLevel)
-	if dynSmem+staticSmem > optinSmem {
-		s.subtree16t = 0
+	maxRedLvl := 0
+	for lvl := maxMegachunkReduceLevels; lvl >= 1; lvl-- {
+		if int32(lvl*megachunkSmemPerLevel)+redStatic <= optinSmem {
+			maxRedLvl = lvl
+
+			break
+		}
+	}
+
+	if maxRedLvl < 1 ||
+		s.drv.cuFuncSetAttribute(s.reduce8tBS, cuFuncAttrMaxDynamicSharedSizeBytes, int32(maxRedLvl*megachunkSmemPerLevel)) != cuSuccess {
+		clearMegachunk()
 
 		return
 	}
 
-	if s.drv.cuFuncSetAttribute(s.subtree16t, cuFuncAttrMaxDynamicSharedSizeBytes, dynSmem) != cuSuccess {
-		s.subtree16t = 0
+	finalDyn := int32(maxMegachunkReduceLevels * megachunkFinalSmemPerLevel)
+	if s.drv.cuFuncGetAttribute(&finalStatic, cuFuncAttrSharedSizeBytes, s.reduce8tBSFinal) != cuSuccess ||
+		finalDyn+finalStatic > optinSmem ||
+		s.drv.cuFuncSetAttribute(s.reduce8tBSFinal, cuFuncAttrMaxDynamicSharedSizeBytes, finalDyn) != cuSuccess {
+		clearMegachunk()
 
 		return
 	}
 
-	// Best-effort carveout hint to maximize concurrent blocks/SM on Volta+/Ampere/Hopper/Blackwell.
-	_ = s.drv.cuFuncSetAttribute(s.subtree16t, cuFuncAttrPreferredSharedMemCarveout, cuSharedMemCarveoutMaxShared)
+	s.reduce8tMaxLevels = maxRedLvl
+
+	// Best-effort carveout hints to maximize concurrent blocks/SM on Volta+/Ampere/Hopper/Blackwell.
+	_ = s.drv.cuFuncSetAttribute(s.subtree8tMC, cuFuncAttrPreferredSharedMemCarveout, cuSharedMemCarveoutMaxShared)
+	_ = s.drv.cuFuncSetAttribute(s.reduce8tBS, cuFuncAttrPreferredSharedMemCarveout, cuSharedMemCarveoutMaxShared)
+	_ = s.drv.cuFuncSetAttribute(s.reduce8tBSFinal, cuFuncAttrPreferredSharedMemCarveout, cuSharedMemCarveoutMaxShared)
 }
 
 // close releases everything open acquired and hashTree allocated. It runs on the
@@ -642,6 +755,7 @@ func (s *session) close() error {
 
 		s.module, s.subtree, s.reduce = 0, 0, 0
 		s.subtreeSmem, s.subtree1, s.subtree16t, s.reduceTopGather = 0, 0, 0, 0
+		s.subtree8tMC, s.reduce8tBS, s.reduce8tBSFinal, s.reduce8tMaxLevels = 0, 0, 0, 0
 	}
 
 	if s.stream != 0 {
@@ -742,34 +856,40 @@ func (s *session) hashTree(ctx context.Context, job gpu.TreeJob) (*gpu.TreeResul
 	s.args.nodes = s.nodes
 	s.args.height = uint32(internalSubh)
 
-	if err := s.launchSubtrees(ctx, job.Prefix, subtrees, internalSubh); err != nil {
-		return nil, err
+	if s.subtree8tMC != 0 && internalTop >= minMegachunkTopLevels {
+		if err := s.runMegachunk(ctx, job.Depth, subtrees, internalSubh, internalTop); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := s.launchSubtrees(ctx, job.Prefix, subtrees, internalSubh); err != nil {
+			return nil, err
+		}
+
+		topLevels := min(internalTop, maxTopGatherLevels)
+		reduceLevels := internalTop - topLevels
+
+		if err := s.launchReduceLevels(subtrees, reduceLevels); err != nil {
+			return nil, err
+		}
+
+		// Reduce the top <= 10 levels in one shared-memory block and pack
+		// [FirstSubtree, Siblings[0..externalTop-1], Root] into s.resultBuf.
+		s.args.gatherNodes = s.nodes
+		s.args.gatherOut = s.resultBuf
+		s.args.gatherSubtrees = subtrees
+		s.args.gatherFirstLevel = uint32(firstLevel)
+		s.args.gatherTop = uint32(internalTop)
+		s.args.gatherTopLevels = uint32(topLevels)
+
+		if rc := s.drv.cuLaunchKernel(
+			s.reduceTopGather, 1, 1, 1, topGatherBlockSize, 1, 1, 0, s.stream, &s.args.gather[0], nil,
+		); rc != cuSuccess {
+			_ = s.drv.cuStreamSynchronize(s.stream)
+			return nil, fmt.Errorf("the reduce_top_gather kernel failed to launch: %w",
+				s.drv.wrap("cuLaunchKernel", rc))
+		}
+		runtime.KeepAlive(s)
 	}
-
-	topLevels := min(internalTop, maxTopGatherLevels)
-	reduceLevels := internalTop - topLevels
-
-	if err := s.launchReduceLevels(subtrees, reduceLevels); err != nil {
-		return nil, err
-	}
-
-	// Reduce the top <= 10 levels in one shared-memory block and pack
-	// [FirstSubtree, Siblings[0..externalTop-1], Root] into s.resultBuf.
-	s.args.gatherNodes = s.nodes
-	s.args.gatherOut = s.resultBuf
-	s.args.gatherSubtrees = subtrees
-	s.args.gatherFirstLevel = uint32(firstLevel)
-	s.args.gatherTop = uint32(internalTop)
-	s.args.gatherTopLevels = uint32(topLevels)
-
-	if rc := s.drv.cuLaunchKernel(
-		s.reduceTopGather, 1, 1, 1, topGatherBlockSize, 1, 1, 0, s.stream, &s.args.gather[0], nil,
-	); rc != cuSuccess {
-		_ = s.drv.cuStreamSynchronize(s.stream)
-		return nil, fmt.Errorf("the reduce_top_gather kernel failed to launch: %w",
-			s.drv.wrap("cuLaunchKernel", rc))
-	}
-	runtime.KeepAlive(s)
 
 	numOut := externalTop + 2
 	if rc := s.drv.cuMemcpyDtoHAsync(
@@ -793,6 +913,104 @@ func (s *session) hashTree(ctx context.Context, job gpu.TreeJob) (*gpu.TreeResul
 	result.Root = unpackNode(s.resultLanes[rootOff : rootOff+nodeLanes])
 
 	return result, nil
+}
+
+// runMegachunk queues the zero-transpose 8T mega-chunk subtree kernel, multi-level
+// bit-sliced reducers, and fused final warp reduction onto s.stream. Output lands in
+// s.resultBuf as [FirstSubtree, Siblings[0..top-1], Root].
+func (s *session) runMegachunk(
+	ctx context.Context, depth int, subtrees uint64, subh, top int,
+) error {
+	const subtreeParts = 8
+	nM := subtrees >> minMegachunkTopLevels
+	parts := uint64(subtreeParts)
+	if nM < subtreeParts {
+		parts = 1
+	}
+
+	countM := uint32(nM / parts)
+	s.args.count = countM
+	s.args.mcShift = uint32(depth - minMegachunkTopLevels)
+
+	grid := (countM + megachunkGroupsPerBlock - 1) / megachunkGroupsPerBlock
+	smem := uint32(subh) * megachunkSmemPerLevel
+
+	for part := range parts {
+		if err := ctx.Err(); err != nil {
+			_ = s.drv.cuStreamSynchronize(s.stream)
+
+			return err
+		}
+
+		s.args.base = uint32(part) * countM
+
+		if rc := s.drv.cuLaunchKernel(
+			s.subtree8tMC, grid, 1, 1, megachunkBlockSize, 1, 1, smem,
+			s.stream, &s.args.subtree8t[0], nil,
+		); rc != cuSuccess {
+			_ = s.drv.cuStreamSynchronize(s.stream)
+
+			return fmt.Errorf("the subtree_8t_megachunk kernel failed to launch: %w",
+				s.drv.wrap("cuLaunchKernel", rc))
+		}
+		runtime.KeepAlive(s)
+	}
+
+	// Ping-pong bit-sliced buffers across the two halves of s.nodes (each subtrees * nodeSize bytes).
+	src := s.nodes
+	dst := s.nodes + subtrees*nodeSize
+	curM := nM
+	levelBase := 0
+	remaining := top - minMegachunkTopLevels
+	s.args.bsResult = s.resultBuf
+
+	for remaining > maxMegachunkReduceLevels {
+		step := min(remaining, s.reduce8tMaxLevels)
+		nextM := curM >> step
+
+		s.args.bsIn = src
+		s.args.bsOut = dst
+		s.args.bsOutM = uint32(nextM)
+		s.args.bsLevelBase = uint32(levelBase)
+		s.args.bsRLvl = uint32(step)
+
+		rGrid := (s.args.bsOutM + megachunkGroupsPerBlock - 1) / megachunkGroupsPerBlock
+		rSmem := uint32(step) * megachunkSmemPerLevel
+
+		if rc := s.drv.cuLaunchKernel(
+			s.reduce8tBS, rGrid, 1, 1, megachunkBlockSize, 1, 1, rSmem,
+			s.stream, &s.args.reduce8t[0], nil,
+		); rc != cuSuccess {
+			_ = s.drv.cuStreamSynchronize(s.stream)
+
+			return fmt.Errorf("the reduce_8t_bitsliced kernel failed to launch: %w",
+				s.drv.wrap("cuLaunchKernel", rc))
+		}
+		runtime.KeepAlive(s)
+
+		src, dst = dst, src
+		curM = nextM
+		levelBase += step
+		remaining -= step
+	}
+
+	s.args.bsIn = src
+	s.args.bsLevelBase = uint32(levelBase)
+	s.args.bsRLvl = uint32(remaining)
+
+	fSmem := uint32(remaining) * megachunkFinalSmemPerLevel
+	if rc := s.drv.cuLaunchKernel(
+		s.reduce8tBSFinal, 1, 1, 1, megachunkFinalBlockSize, 1, 1, fSmem,
+		s.stream, &s.args.reduce8tFinal[0], nil,
+	); rc != cuSuccess {
+		_ = s.drv.cuStreamSynchronize(s.stream)
+
+		return fmt.Errorf("the reduce_8t_bitsliced_final kernel failed to launch: %w",
+			s.drv.wrap("cuLaunchKernel", rc))
+	}
+	runtime.KeepAlive(s)
+
+	return nil
 }
 
 // launchSubtrees queues the subtree/leaf kernel(s) asynchronously onto s.stream.

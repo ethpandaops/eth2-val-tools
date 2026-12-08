@@ -14,9 +14,26 @@
  *   subtree_1(sp, out, base, count)
  *       Zero-stack specialized entry point for subh == 1 (blockDim.x == 128).
  *   subtree_16t(sp, out, base, count, subh)
- *       16-thread half-warp bit-sliced LOP3+SHFL entry point for subh in 1..8
+ *       16-thread half-warp bit-sliced LOP3+SHFL+IMAD entry point for subh in 1..8
  *       (blockDim.x == 128, 8 half-warps = 256 subtrees/block, dynamic shared memory
  *       = subh * 16 * 128 * 4 bytes). Requires base % 32 == 0 and count % 32 == 0.
+ *   subtree_8t_megachunk(sp, out_bs, base_m, count_m, subh, mc_shift)
+ *       8-thread quarter-warp bit-sliced zero-transpose mega-chunk entry point for
+ *       subh in 1..6 and depth >= subh + 5 (blockDim.x == 128, 16 quarter-warps/block,
+ *       dynamic shared memory = subh * 32 * 128 * 4 bytes). Bit k in 0..31 of each
+ *       u32 word holds mega-chunk k (at leaf bit offset mc_shift = depth - 5); output
+ *       stays bit-sliced in out_bs[(m << 8) + (w*8 + s)*8 + lane8] (zero untranspose).
+ *   reduce_8t_bitsliced(in_bs, out_bs, result_buf, out_m, level_base, r_lvl)
+ *       8-thread quarter-warp bit-sliced multi-level reducer (r_lvl in 1..5,
+ *       blockDim.x == 128, dynamic shared memory = r_lvl * 32 * 128 * 4 bytes).
+ *       Reduces out_m << r_lvl bit-sliced entries to out_m entries while recording
+ *       mega-chunk 0's FirstSubtree (when level_base == 0) and Siblings[level_base + j]
+ *       directly into result_buf.
+ *   reduce_8t_bitsliced_final(in_bs, result_buf, level_base, r_lvl)
+ *       Single-warp (blockDim.x == 32) final bit-sliced reducer (r_lvl in 0..5,
+ *       dynamic shared memory = r_lvl * 32 * 32 * 4 bytes): reduces 2^r_lvl entries
+ *       to 1, untransposes the 32 mega-chunk roots into shared memory, reduces the
+ *       top 5 levels, and writes remaining Siblings and Root into result_buf.
  *   reduce(in, out, count)
  *       Thread i < count writes keccak256(in node 2i | in node 2i + 1) to out node i.
  *       in and out must not overlap.
@@ -337,12 +354,46 @@ extern "C" __global__ void subtree(const u64 *pre, u64 *out, u32 base, u32 count
     store_node(out, (u64)t, root);
 }
 
-/* ---------- 16-thread half-warp bit-sliced Keccak-f[1600] (LOP3 + SHFL.IDX) ----------
- * Each 16-thread half-warp computes 32 consecutive subtrees in parallel. Thread lane16
- * (0..15) holds 4 bit-positions (4*lane16 + s, s in 0..3) of every 64-bit Keccak lane
- * across all 32 subtrees (bit k of u32 word = subtree hw_t_base + k). All Keccak bit
- * rotations become exact intra-word selects + 16-lane shfl.sync.idx.b32 exchanges, and
- * Theta/Chi become pure 32-bit LOP3.LUT instructions (0x96 / 0xd2). */
+/* ---------- Bit-sliced Keccak-f[1600] primitives (16T half-warp & 8T quarter-warp) ----------
+ * 16T (subtree_16t): each 16-thread half-warp computes 32 consecutive subtrees in parallel
+ * (thread lane16 in 0..15 holds 4 bit-positions 4*lane16 + s, s in 0..3, of every 64-bit
+ * Keccak lane across 32 subtrees). Uses IMAD-based zero-LOP3 iota, 128-bit LDS.128 R0
+ * loads, branchless index splat, and single-slice padding masks.
+ *
+ * 8T-MC (subtree_8t_megachunk + reduce_8t_bitsliced + reduce_8t_bitsliced_final): each
+ * 8-thread quarter-warp computes 32 top-level mega-chunks (bit k = mega-chunk k at leaf
+ * offset mc_shift = depth - 5, thread lane8 in 0..7 holds 8 bit-positions 8*lane8 + s,
+ * s in 0..7). Subtree roots stay bit-sliced across multi-level 8T reductions with zero
+ * intermediate untranspose; only the final 32 mega-chunk roots are untransposed in a
+ * single warp alongside mega-chunk 0's FirstSubtree and Siblings extraction. */
+
+__device__ __forceinline__ u64 secret_pre_field(const SecretPre &sp, u32 f) {
+    switch (f) {
+        case 0:  return sp.p0;
+        case 1:  return sp.p1;
+        case 2:  return sp.p3;
+        case 3:  return sp.p4;
+        case 4:  return sp.p5;
+        case 5:  return sp.p6;
+        case 6:  return sp.d0;
+        case 7:  return sp.p0_xor_rol_p2;
+        case 8:  return sp.b0;
+        case 9:  return sp.b2;
+        case 10: return sp.b3;
+        case 11: return sp.b5;
+        case 12: return sp.b7;
+        case 13: return sp.b9;
+        case 14: return sp.b11;
+        case 15: return sp.b12;
+        case 16: return sp.b14;
+        case 17: return sp.b18;
+        case 18: return sp.b19;
+        case 19: return sp.b20;
+        case 20: return sp.b21;
+        case 21: return sp.b23;
+        default: return LEAF_DOMAIN;
+    }
+}
 
 __device__ __forceinline__ u32 xor3_u32(u32 a, u32 b, u32 c) {
     u32 r;
@@ -356,6 +407,13 @@ __device__ __forceinline__ u32 chi_u32(u32 a, u32 b, u32 c) {
     return r;
 }
 
+/* Linear IMAD bit-invert: ma = (0xffffffff, 0xffffffff) computes ~x, (1, 0) computes x. */
+__device__ __forceinline__ u32 imad_lin(u32 x, uint2 ma) {
+    u32 r;
+    asm("mad.lo.u32 %0, %1, %2, %3;" : "=r"(r) : "r"(x), "r"(ma.x), "r"(ma.y));
+    return r;
+}
+
 /* 16-lane sub-warp indexed shuffle (segmask=0x10, maxLane=0x0f; equivalent to
  * __shfl_sync(0xffffffffu, v, s, 16)). All 32 warp lanes must participate. */
 __device__ __forceinline__ u32 shfl16(u32 v, u32 s) {
@@ -364,12 +422,26 @@ __device__ __forceinline__ u32 shfl16(u32 v, u32 s) {
     return r;
 }
 
-__device__ __forceinline__ u32 k_bit_mask(int d) {
+/* 8-lane quarter-warp indexed / butterfly-4 shuffles (segmask=0x18, maxLane=0x1f). */
+__device__ __forceinline__ u32 shfl8(u32 v, u32 s) {
+    u32 r;
+    asm("shfl.sync.idx.b32 %0, %1, %2, 0x181f, 0xffffffff;" : "=r"(r) : "r"(v), "r"(s));
+    return r;
+}
+
+__device__ __forceinline__ u32 shfl8_bfly4(u32 v) {
+    u32 r;
+    asm("shfl.sync.bfly.b32 %0, %1, 4, 0x181f, 0xffffffff;" : "=r"(r) : "r"(v));
+    return r;
+}
+
+__device__ __forceinline__ u32 k_bit_mask_init(int d) {
     if (d == 0) return 0xAAAAAAAAu;
     if (d == 1) return 0xCCCCCCCCu;
     if (d == 2) return 0xF0F0F0F0u;
     if (d == 3) return 0xFF00FF00u;
-    return 0xFFFF0000u;
+    if (d == 4) return 0xFFFF0000u;
+    return 0u;
 }
 
 struct Idx15 {
@@ -414,24 +486,32 @@ __device__ __forceinline__ void rol4(u32 i0, u32 i1, u32 i2, u32 i3, u32 out[4],
         a[s][i4] = chi_u32(b4[s], b0[s], b1[s]); \
     }
 
-/* Splat a 64-bit value where bits [k_shift .. k_shift+4] vary across subtree k in 0..31
- * (requires bits [k_shift .. k_shift+4] of base_val to be zero, guaranteed by base % 32 == 0). */
-__device__ __forceinline__ void splat_idx16(u64 base_val, int k_shift, u32 lane16, u32 o[4]) {
-    #pragma unroll
-    for (int s = 0; s < 4; ++s) {
-        int b = (int)(lane16 << 2) + s;
-        int d = b - k_shift;
-        o[s] = (d >= 0 && d < 5) ? k_bit_mask(d) : (u32)(-(int)((base_val >> b) & 1ULL));
-    }
+/* Branchless 16T index splat using precomputed uint4 k-masks in shared memory. */
+__device__ __forceinline__ void splat_idx16_bl(
+    u64 val, const uint4 * __restrict__ kmask4, u32 lane16, u32 o[4])
+{
+    u32 nib = (u32)(val >> (lane16 << 2));
+    uint4 k = kmask4[lane16];
+    o[0] = k.x | (u32)(-(int)((nib >> 0) & 1u));
+    o[1] = k.y | (u32)(-(int)((nib >> 1) & 1u));
+    o[2] = k.z | (u32)(-(int)((nib >> 2) & 1u));
+    o[3] = k.w | (u32)(-(int)((nib >> 3) & 1u));
+}
+
+__device__ __forceinline__ void load_sp4(
+    const uint4 * __restrict__ smem_sp4, int f, u32 lane16, u32 o[4])
+{
+    uint4 v = smem_sp4[f * 16 + lane16];
+    o[0] = v.x; o[1] = v.y; o[2] = v.z; o[3] = v.w;
 }
 
 /* Untranspose one 64-bit Keccak lane across 32 subtrees within a 16-thread half-warp:
  * thread lane16 receives out_lo16 (for subtree hw_t_base + lane16) and out_hi16 (for
  * subtree hw_t_base + lane16 + 16). All 32 warp lanes must participate. */
 __device__ __forceinline__ void untranspose16_u64(
-    const u32 v[4], u32 lane16, u32 half_id, u64 &out_lo16, u64 &out_hi16)
+    const u32 v[4], u32 lane16, u32 half_in_warp, u64 &out_lo16, u64 &out_hi16)
 {
-    u32 shift = half_id * 16u;
+    u32 shift = half_in_warp * 16u;
     u32 my0_a = 0, my1_a = 0, my2_a = 0, my3_a = 0;
     u32 my0_b = 0, my1_b = 0, my2_b = 0, my3_b = 0;
     #pragma unroll
@@ -463,44 +543,48 @@ __device__ __forceinline__ void untranspose16_u64(
     out_hi16 = rb;
 }
 
-/* 16-thread half-warp bit-sliced subtree kernel for subh in 1..8 (blockDim.x == 128,
- * 8 half-warps = 256 subtrees/block, dynamic smem = subh * 16 * 128 * 4 bytes).
- * Requires base % 32 == 0 and count % 32 == 0. Warp-uniform exit guard ensures all 32
- * lanes of every active warp participate in shfl16 and __ballot_sync. */
+/* 16-thread half-warp bit-sliced subtree kernel (16T-r2) for subh in 1..8
+ * (blockDim.x == 128, 8 half-warps = 256 subtrees/block, dynamic smem = subh * 16 * 128 * 4 B,
+ * static smem = 15,616 B). Requires base % 32 == 0 and count % 32 == 0. Warp-uniform exit
+ * guard ensures all 32 lanes of every active warp participate in shfl16 and __ballot_sync. */
 extern "C" __global__ void __launch_bounds__(128, 3)
 subtree_16t(const SecretPre sp, u64 * __restrict__ out, u32 base, u32 count, u32 subh) {
     constexpr u32 BLK = 128;
-    __shared__ u64 smem_sp_raw[25];
-    __shared__ u32 smem_sp[25 * 64]; /* bank-conflict-free [f*64 + s*16 + lane16] */
-    __shared__ u32 smem_rc[24 * 64]; /* bank-conflict-free [r*64 + s*16 + lane16] */
+    __shared__ uint2 smem_rc2[24 * 48];  /* packed slices {0, 1, 3}: 9,216 B */
+    __shared__ uint4 smem_sp4[23 * 16];  /* LDS.128 SecretPre + LEAF_DOMAIN: 5,888 B */
+    __shared__ uint4 smem_km_sec[16];    /* branchless secret k-mask: 256 B */
+    __shared__ uint4 smem_km_lf[16];     /* branchless leaf k-mask: 256 B */
     extern __shared__ u32 smem_stack[];
 
     u32 tid = threadIdx.x;
     u32 lane16 = tid & 15u;
     u32 half_in_warp = (tid >> 4) & 1u;
 
-    if (tid == 0) {
-        smem_sp_raw[0]  = sp.p0;  smem_sp_raw[1]  = sp.p1;  smem_sp_raw[2]  = sp.p3;
-        smem_sp_raw[3]  = sp.p4;  smem_sp_raw[4]  = sp.p5;  smem_sp_raw[5]  = sp.p6;
-        smem_sp_raw[6]  = sp.d0;  smem_sp_raw[7]  = sp.p0_xor_rol_p2;
-        smem_sp_raw[8]  = sp.b0;  smem_sp_raw[9]  = sp.b2;  smem_sp_raw[10] = sp.b3;
-        smem_sp_raw[11] = sp.b5;  smem_sp_raw[12] = sp.b7;  smem_sp_raw[13] = sp.b9;
-        smem_sp_raw[14] = sp.b11; smem_sp_raw[15] = sp.b12; smem_sp_raw[16] = sp.b14;
-        smem_sp_raw[17] = sp.b18; smem_sp_raw[18] = sp.b19; smem_sp_raw[19] = sp.b20;
-        smem_sp_raw[20] = sp.b21; smem_sp_raw[21] = sp.b23;
-        smem_sp_raw[22] = LEAF_DOMAIN;
-        smem_sp_raw[23] = PAD_END;
-        smem_sp_raw[24] = 1ULL;
+    constexpr int S16_MAP[3] = {0, 1, 3};
+    for (u32 idx = tid; idx < 24u * 48u; idx += BLK) {
+        u32 r = idx / 48u, rem = idx % 48u, k = rem >> 4, l = rem & 15u;
+        u32 bit = (u32)((c_rc[r] >> (4u * l + (u32)S16_MAP[k])) & 1ULL);
+        smem_rc2[idx] = make_uint2(bit ? 0xffffffffu : 1u, bit ? 0xffffffffu : 0u);
     }
-    __syncthreads();
-
-    for (u32 idx = tid; idx < 25u * 64u; idx += BLK) {
-        u32 f = idx >> 6, rem = idx & 63u, s = rem >> 4, l = rem & 15u;
-        smem_sp[idx] = (u32)(-(int)((smem_sp_raw[f] >> (4u * l + s)) & 1ULL));
+    for (u32 idx = tid; idx < 23u * 16u; idx += BLK) {
+        u32 f = idx >> 4, l = idx & 15u;
+        u64 v = secret_pre_field(sp, f);
+        u32 b0 = 4u * l;
+        smem_sp4[idx] = make_uint4(
+            (u32)(-(int)((v >> (b0 + 0u)) & 1ULL)),
+            (u32)(-(int)((v >> (b0 + 1u)) & 1ULL)),
+            (u32)(-(int)((v >> (b0 + 2u)) & 1ULL)),
+            (u32)(-(int)((v >> (b0 + 3u)) & 1ULL)));
     }
-    for (u32 idx = tid; idx < 24u * 64u; idx += BLK) {
-        u32 r = idx >> 6, rem = idx & 63u, s = rem >> 4, l = rem & 15u;
-        smem_rc[idx] = (u32)(-(int)((c_rc[r] >> (4u * l + s)) & 1ULL));
+    if (tid < 16u) {
+        int b0 = (int)(4u * tid);
+        int ks = (int)subh + 16, kl = (int)subh;
+        smem_km_sec[tid] = make_uint4(
+            k_bit_mask_init(b0 + 0 - ks), k_bit_mask_init(b0 + 1 - ks),
+            k_bit_mask_init(b0 + 2 - ks), k_bit_mask_init(b0 + 3 - ks));
+        smem_km_lf[tid] = make_uint4(
+            k_bit_mask_init(b0 + 0 - kl), k_bit_mask_init(b0 + 1 - kl),
+            k_bit_mask_init(b0 + 2 - kl), k_bit_mask_init(b0 + 3 - kl));
     }
     __syncthreads();
 
@@ -516,8 +600,6 @@ subtree_16t(const SecretPre sp, u64 * __restrict__ out, u32 base, u32 count, u32
     u32 nleaves = 1u << subh;
     u32 n[4][4];
 
-    #define SP(f, s) smem_sp[(f) * 64 + (s) * 16 + lane16]
-
     for (u32 i = 0; i < nleaves; ++i) {
         u32 merges = (u32)__ffs(~i) - 1u;
         if (merges > subh) merges = subh;
@@ -530,63 +612,78 @@ subtree_16t(const SecretPre sp, u64 * __restrict__ out, u32 base, u32 count, u32
             if (ph == 0u) {
                 u64 base_idx = (hw_t_base << subh) + (u64)i;
                 u32 idx_sh[4];
-                splat_idx16(base_idx << 16, (int)subh + 16, lane16, idx_sh);
-                u32 s5[4], c0[4], d1[4], d4[4];
+                splat_idx16_bl(base_idx << 16, smem_km_sec, lane16, idx_sh);
+                u32 s5[4], c0[4], d1[4], d4[4], spv[4];
+                load_sp4(smem_sp4, 4, lane16, spv);
                 #pragma unroll
-                for (int s = 0; s < 4; ++s) {
-                    s5[s] = SP(4, s) ^ idx_sh[s];
-                    c0[s] = SP(0, s) ^ s5[s];
-                    d1[s] = s5[s] ^ SP(7, s);
-                }
+                for (int s = 0; s < 4; ++s) s5[s] = spv[s] ^ idx_sh[s];
+                load_sp4(smem_sp4, 0, lane16, spv);
+                #pragma unroll
+                for (int s = 0; s < 4; ++s) c0[s] = spv[s] ^ s5[s];
+                load_sp4(smem_sp4, 7, lane16, spv);
+                #pragma unroll
+                for (int s = 0; s < 4; ++s) d1[s] = s5[s] ^ spv[s];
                 u32 c0r0 = shfl16(c0[3], li.get<1>());
-                d4[0] = SP(2, 0) ^ c0r0;  d4[1] = SP(2, 1) ^ c0[0];
-                d4[2] = SP(2, 2) ^ c0[1]; d4[3] = SP(2, 3) ^ c0[2];
+                load_sp4(smem_sp4, 2, lane16, spv);
+                d4[0] = spv[0] ^ c0r0;  d4[1] = spv[1] ^ c0[0];
+                d4[2] = spv[2] ^ c0[1]; d4[3] = spv[3] ^ c0[2];
 
-                #pragma unroll
-                for (int s = 0; s < 4; ++s) { b0[s] = SP(8, s); b2[s] = SP(9, s); b3[s] = SP(10, s); }
-                rol4<44>(SP(5, 0) ^ d1[0], SP(5, 1) ^ d1[1], SP(5, 2) ^ d1[2], SP(5, 3) ^ d1[3], b1, li);
+                load_sp4(smem_sp4, 8, lane16, b0);
+                load_sp4(smem_sp4, 5, lane16, spv);
+                rol4<44>(spv[0] ^ d1[0], spv[1] ^ d1[1], spv[2] ^ d1[2], spv[3] ^ d1[3], b1, li);
+                load_sp4(smem_sp4, 9, lane16, b2);
+                load_sp4(smem_sp4, 10, lane16, b3);
                 rol4<14>(d4[0], d4[1], d4[2], d4[3], b4, li);
                 CHI16_SET(a, 0, 1, 2, 3, 4, b0, b1, b2, b3, b4);
-                /* Keccak RCs only set bits 2^j - 1 (s in {0, 1, 3}); s == 2 is always zero. */
-                a[0][0] ^= smem_rc[0 * 16 + lane16];
-                a[1][0] ^= smem_rc[1 * 16 + lane16];
-                a[3][0] ^= smem_rc[3 * 16 + lane16];
+                if (lane16 == 0u) a[0][0] = ~a[0][0];
 
-                #pragma unroll
-                for (int s = 0; s < 4; ++s) { b0[s] = SP(11, s); b2[s] = SP(12, s); b4[s] = SP(13, s); }
+                load_sp4(smem_sp4, 11, lane16, b0);
                 rol4<20>(d4[0], d4[1], d4[2], d4[3], b1, li);
-                rol4<45>(SP(23, 0) ^ d1[0], SP(23, 1) ^ d1[1], SP(23, 2) ^ d1[2], SP(23, 3) ^ d1[3], b3, li);
+                load_sp4(smem_sp4, 12, lane16, b2);
+                u32 d1_3 = (lane16 == 15u) ? ~d1[3] : d1[3];
+                rol4<45>(d1[0], d1[1], d1[2], d1_3, b3, li);
+                load_sp4(smem_sp4, 13, lane16, b4);
                 CHI16_SET(a, 5, 6, 7, 8, 9, b0, b1, b2, b3, b4);
 
-                #pragma unroll
-                for (int s = 0; s < 4; ++s) { b1[s] = SP(14, s); b2[s] = SP(15, s); b4[s] = SP(16, s); }
-                rol4<1>(SP(1, 0) ^ d1[0], SP(1, 1) ^ d1[1], SP(1, 2) ^ d1[2], SP(1, 3) ^ d1[3], b0, li);
+                load_sp4(smem_sp4, 1, lane16, spv);
+                rol4<1>(spv[0] ^ d1[0], spv[1] ^ d1[1], spv[2] ^ d1[2], spv[3] ^ d1[3], b0, li);
+                load_sp4(smem_sp4, 14, lane16, b1);
+                load_sp4(smem_sp4, 15, lane16, b2);
                 rol4<8>(d4[0], d4[1], d4[2], d4[3], b3, li);
+                load_sp4(smem_sp4, 16, lane16, b4);
                 CHI16_SET(a, 10, 11, 12, 13, 14, b0, b1, b2, b3, b4);
 
-                #pragma unroll
-                for (int s = 0; s < 4; ++s) { b3[s] = SP(17, s); b4[s] = SP(18, s); }
-                rol4<27>(SP(3, 0) ^ d4[0], SP(3, 1) ^ d4[1], SP(3, 2) ^ d4[2], SP(3, 3) ^ d4[3], b0, li);
-                rol4<36>(s5[0] ^ SP(6, 0), s5[1] ^ SP(6, 1), s5[2] ^ SP(6, 2), s5[3] ^ SP(6, 3), b1, li);
+                load_sp4(smem_sp4, 3, lane16, spv);
+                rol4<27>(spv[0] ^ d4[0], spv[1] ^ d4[1], spv[2] ^ d4[2], spv[3] ^ d4[3], b0, li);
+                load_sp4(smem_sp4, 6, lane16, spv);
+                rol4<36>(s5[0] ^ spv[0], s5[1] ^ spv[1], s5[2] ^ spv[2], s5[3] ^ spv[3], b1, li);
                 rol4<10>(d1[0], d1[1], d1[2], d1[3], b2, li);
+                load_sp4(smem_sp4, 17, lane16, b3);
+                load_sp4(smem_sp4, 18, lane16, b4);
                 CHI16_SET(a, 15, 16, 17, 18, 19, b0, b1, b2, b3, b4);
 
-                #pragma unroll
-                for (int s = 0; s < 4; ++s) { b0[s] = SP(19, s); b1[s] = SP(20, s); b3[s] = SP(21, s); }
+                load_sp4(smem_sp4, 19, lane16, b0);
+                load_sp4(smem_sp4, 20, lane16, b1);
                 rol4<39>(d4[0], d4[1], d4[2], d4[3], b2, li);
+                load_sp4(smem_sp4, 21, lane16, b3);
                 rol4<2>(d1[0], d1[1], d1[2], d1[3], b4, li);
                 CHI16_SET(a, 20, 21, 22, 23, 24, b0, b1, b2, b3, b4);
             } else if (ph == 1u) {
                 u64 base_idx = (hw_t_base << subh) + (u64)i;
                 u32 s5[4];
-                splat_idx16(base_idx, (int)subh, lane16, s5);
+                splat_idx16_bl(base_idx, smem_km_lf, lane16, s5);
+                u32 ld[4];
+                load_sp4(smem_sp4, 22, lane16, ld);
+                u32 m_one = (lane16 == 0u)  ? 0xffffffffu : 0u;
+                u32 m_pad = (lane16 == 15u) ? 0xffffffffu : 0u;
                 u32 c[4][5], d[4][5];
                 #pragma unroll
                 for (int s = 0; s < 4; ++s) {
-                    c[s][0] = SP(22, s) ^ s5[s];
-                    c[s][1] = xor3_u32(n[s][0], SP(24, s), SP(23, s));
+                    c[s][0] = ld[s] ^ s5[s];
+                    c[s][1] = n[s][0];
                     c[s][2] = n[s][1]; c[s][3] = n[s][2]; c[s][4] = n[s][3];
                 }
+                c[0][1] ^= m_one; c[3][1] ^= m_pad;
                 u32 idx1 = li.get<1>();
                 #pragma unroll
                 for (int x = 0; x < 5; ++x) {
@@ -597,20 +694,18 @@ subtree_16t(const SecretPre sp, u64 * __restrict__ out, u32 base, u32 count, u32
                     d[3][x] = c[3][xp] ^ c[2][xn];
                 }
                 #pragma unroll
-                for (int s = 0; s < 4; ++s) b0[s] = SP(22, s) ^ d[s][0];
-                rol4<44>(SP(24, 0) ^ d[0][1], SP(24, 1) ^ d[1][1], SP(24, 2) ^ d[2][1], SP(24, 3) ^ d[3][1], b1, li);
+                for (int s = 0; s < 4; ++s) b0[s] = ld[s] ^ d[s][0];
+                rol4<44>(d[0][1] ^ m_one, d[1][1], d[2][1], d[3][1], b1, li);
                 rol4<43>(d[0][2], d[1][2], d[2][2], d[3][2], b2, li);
                 rol4<21>(d[0][3], d[1][3], d[2][3], d[3][3], b3, li);
                 rol4<14>(d[0][4], d[1][4], d[2][4], d[3][4], b4, li);
                 CHI16_SET(a, 0, 1, 2, 3, 4, b0, b1, b2, b3, b4);
-                a[0][0] ^= smem_rc[0 * 16 + lane16];
-                a[1][0] ^= smem_rc[1 * 16 + lane16];
-                a[3][0] ^= smem_rc[3 * 16 + lane16];
+                a[0][0] ^= m_one;
 
                 rol4<28>(n[0][2] ^ d[0][3], n[1][2] ^ d[1][3], n[2][2] ^ d[2][3], n[3][2] ^ d[3][3], b0, li);
                 rol4<20>(d[0][4], d[1][4], d[2][4], d[3][4], b1, li);
                 rol4<3>(d[0][0], d[1][0], d[2][0], d[3][0], b2, li);
-                rol4<45>(SP(23, 0) ^ d[0][1], SP(23, 1) ^ d[1][1], SP(23, 2) ^ d[2][1], SP(23, 3) ^ d[3][1], b3, li);
+                rol4<45>(d[0][1], d[1][1], d[2][1], d[3][1] ^ m_pad, b3, li);
                 rol4<61>(d[0][2], d[1][2], d[2][2], d[3][2], b4, li);
                 CHI16_SET(a, 5, 6, 7, 8, 9, b0, b1, b2, b3, b4);
 
@@ -642,15 +737,18 @@ subtree_16t(const SecretPre sp, u64 * __restrict__ out, u32 base, u32 count, u32
                 for (int w = 0; w < 4; ++w)
                     #pragma unroll
                     for (int s = 0; s < 4; ++s) l[s][w] = smem_stack[base_sm + (w * 4 + s) * BLK];
+                u32 m_one = (lane16 == 0u)  ? 0xffffffffu : 0u;
+                u32 m_pad = (lane16 == 15u) ? 0xffffffffu : 0u;
                 u32 c[4][5], d[4][5];
                 #pragma unroll
                 for (int s = 0; s < 4; ++s) {
                     c[s][0] = l[s][0] ^ n[s][1];
-                    c[s][1] = xor3_u32(l[s][1], n[s][2], SP(23, s));
+                    c[s][1] = l[s][1] ^ n[s][2];
                     c[s][2] = l[s][2] ^ n[s][3];
-                    c[s][3] = l[s][3] ^ SP(24, s);
+                    c[s][3] = l[s][3];
                     c[s][4] = n[s][0];
                 }
+                c[3][1] ^= m_pad; c[0][3] ^= m_one;
                 u32 idx1 = li.get<1>();
                 #pragma unroll
                 for (int x = 0; x < 5; ++x) {
@@ -667,14 +765,12 @@ subtree_16t(const SecretPre sp, u64 * __restrict__ out, u32 base, u32 count, u32
                 rol4<21>(d[0][3], d[1][3], d[2][3], d[3][3], b3, li);
                 rol4<14>(d[0][4], d[1][4], d[2][4], d[3][4], b4, li);
                 CHI16_SET(a, 0, 1, 2, 3, 4, b0, b1, b2, b3, b4);
-                a[0][0] ^= smem_rc[0 * 16 + lane16];
-                a[1][0] ^= smem_rc[1 * 16 + lane16];
-                a[3][0] ^= smem_rc[3 * 16 + lane16];
+                a[0][0] ^= m_one;
 
                 rol4<28>(l[0][3] ^ d[0][3], l[1][3] ^ d[1][3], l[2][3] ^ d[2][3], l[3][3] ^ d[3][3], b0, li);
                 rol4<20>(d[0][4], d[1][4], d[2][4], d[3][4], b1, li);
                 rol4<3>(d[0][0], d[1][0], d[2][0], d[3][0], b2, li);
-                rol4<45>(SP(23, 0) ^ d[0][1], SP(23, 1) ^ d[1][1], SP(23, 2) ^ d[2][1], SP(23, 3) ^ d[3][1], b3, li);
+                rol4<45>(d[0][1], d[1][1], d[2][1], d[3][1] ^ m_pad, b3, li);
                 rol4<61>(d[0][2], d[1][2], d[2][2], d[3][2], b4, li);
                 CHI16_SET(a, 5, 6, 7, 8, 9, b0, b1, b2, b3, b4);
 
@@ -693,7 +789,7 @@ subtree_16t(const SecretPre sp, u64 * __restrict__ out, u32 base, u32 count, u32
                 CHI16_SET(a, 15, 16, 17, 18, 19, b0, b1, b2, b3, b4);
 
                 rol4<62>(l[0][2] ^ d[0][2], l[1][2] ^ d[1][2], l[2][2] ^ d[2][2], l[3][2] ^ d[3][2], b0, li);
-                rol4<55>(SP(24, 0) ^ d[0][3], SP(24, 1) ^ d[1][3], SP(24, 2) ^ d[2][3], SP(24, 3) ^ d[3][3], b1, li);
+                rol4<55>(d[0][3] ^ m_one, d[1][3], d[2][3], d[3][3], b1, li);
                 rol4<39>(d[0][4], d[1][4], d[2][4], d[3][4], b2, li);
                 rol4<41>(d[0][0], d[1][0], d[2][0], d[3][0], b3, li);
                 rol4<2>(d[0][1], d[1][1], d[2][1], d[3][1], b4, li);
@@ -714,9 +810,9 @@ subtree_16t(const SecretPre sp, u64 * __restrict__ out, u32 base, u32 count, u32
 
                 R16_LANE(a, b0, 0, 4, 1, 0);   R16_LANE(a, b1, 6, 0, 2, 44); R16_LANE(a, b2, 12, 1, 3, 43); R16_LANE(a, b3, 18, 2, 4, 21); R16_LANE(a, b4, 24, 3, 0, 14);
                 CHI16_SET(a, 0, 6, 12, 18, 24, b0, b1, b2, b3, b4);
-                a[0][0] ^= smem_rc[r * 64 + 0 * 16 + lane16];
-                a[1][0] ^= smem_rc[r * 64 + 1 * 16 + lane16];
-                a[3][0] ^= smem_rc[r * 64 + 3 * 16 + lane16];
+                a[0][0] = imad_lin(a[0][0], smem_rc2[r * 48 + 0 * 16 + lane16]);
+                a[1][0] = imad_lin(a[1][0], smem_rc2[r * 48 + 1 * 16 + lane16]);
+                a[3][0] = imad_lin(a[3][0], smem_rc2[r * 48 + 2 * 16 + lane16]);
 
                 R16_LANE(a, b0, 3, 2, 4, 28);  R16_LANE(a, b1, 9, 3, 0, 20);  R16_LANE(a, b2, 10, 4, 1, 3);  R16_LANE(a, b3, 16, 0, 2, 45); R16_LANE(a, b4, 22, 1, 3, 61);
                 CHI16_SET(a, 3, 9, 10, 16, 22, b0, b1, b2, b3, b4);
@@ -759,16 +855,15 @@ subtree_16t(const SecretPre sp, u64 * __restrict__ out, u32 base, u32 count, u32
                 #pragma unroll
                 for (int x = 0; x < 5; ++x) r0[x] = shfl16(c[3][x], idx1);
                 R16_LANE(a, b0, 0, 4, 1, 0); R16_LANE(a, b1, 6, 0, 2, 44); R16_LANE(a, b2, 12, 1, 3, 43); R16_LANE(a, b3, 18, 2, 4, 21); R16_LANE(a, b4, 24, 3, 0, 14);
-                n[0][0] = chi_u32(b0[0], b1[0], b2[0]) ^ smem_rc[23 * 64 + 0 * 16 + lane16];
-                n[1][0] = chi_u32(b0[1], b1[1], b2[1]) ^ smem_rc[23 * 64 + 1 * 16 + lane16];
-                n[2][0] = chi_u32(b0[2], b1[2], b2[2]);
-                n[3][0] = chi_u32(b0[3], b1[3], b2[3]) ^ smem_rc[23 * 64 + 3 * 16 + lane16];
                 #pragma unroll
                 for (int s = 0; s < 4; ++s) {
+                    n[s][0] = chi_u32(b0[s], b1[s], b2[s]);
                     n[s][1] = chi_u32(b1[s], b2[s], b3[s]);
                     n[s][2] = chi_u32(b2[s], b3[s], b4[s]);
                     n[s][3] = chi_u32(b3[s], b4[s], b0[s]);
                 }
+                /* RC[23] = 0x8000000080008008ULL sets only slice s == 3 on lane16 in {0, 3, 7, 15}. */
+                if ((0x8089u >> lane16) & 1u) n[3][0] = ~n[3][0];
             }
         }
         if (merges < subh) {
@@ -779,7 +874,6 @@ subtree_16t(const SecretPre sp, u64 * __restrict__ out, u32 base, u32 count, u32
                 for (int s = 0; s < 4; ++s) smem_stack[base_sm + (w * 4 + s) * BLK] = n[s][w];
         }
     }
-    #undef SP
 
     u64 out_a[4], out_b[4];
     #pragma unroll
@@ -797,6 +891,769 @@ subtree_16t(const SecretPre sp, u64 * __restrict__ out, u32 base, u32 count, u32
 
 #undef R16_LANE
 #undef CHI16_SET
+
+/* ---------- 8-thread quarter-warp zero-transpose mega-chunk pipeline (8T-MC) ---------- */
+
+struct Idx7OnFly {
+    u32 lane8;
+    __device__ __forceinline__ void init(u32 l8) { lane8 = l8; }
+    template <int D> __device__ __forceinline__ u32 get() const { return lane8 + (u32)(8 - (D & 7)); }
+};
+
+template <int R, int S>
+__device__ __forceinline__ u32 rol8_arr_one(const u32 v[8], const Idx7OnFly &li) {
+    constexpr int q = R >> 3, rem = R & 7;
+    constexpr int src_s = (S - rem) & 7;
+    constexpr int dq = (S >= rem ? q : (q + 1)) & 7;
+    u32 x = v[src_s];
+    if constexpr (dq == 0) return x;
+    else if constexpr (dq == 4) return shfl8_bfly4(x);
+    else return shfl8(x, li.get<dq>());
+}
+
+template <int R>
+__device__ __forceinline__ void rol8_arr(const u32 v[8], u32 out[8], const Idx7OnFly &li) {
+    out[0] = rol8_arr_one<R, 0>(v, li); out[1] = rol8_arr_one<R, 1>(v, li);
+    out[2] = rol8_arr_one<R, 2>(v, li); out[3] = rol8_arr_one<R, 3>(v, li);
+    out[4] = rol8_arr_one<R, 4>(v, li); out[5] = rol8_arr_one<R, 5>(v, li);
+    out[6] = rol8_arr_one<R, 6>(v, li); out[7] = rol8_arr_one<R, 7>(v, li);
+}
+
+template <int R>
+__device__ __forceinline__ void rol8_mat(
+    const u32 a[8][25], int idx, u32 out[8], const Idx7OnFly &li)
+{
+    u32 v[8] = {
+        a[0][idx], a[1][idx], a[2][idx], a[3][idx],
+        a[4][idx], a[5][idx], a[6][idx], a[7][idx]
+    };
+    rol8_arr<R>(v, out, li);
+}
+
+#define CHI8_SET(a, i0, i1, i2, i3, i4, b0, b1, b2, b3, b4) \
+    for (int s = 0; s < 8; ++s) { \
+        a[s][i0] = chi_u32(b0[s], b1[s], b2[s]); \
+        a[s][i1] = chi_u32(b1[s], b2[s], b3[s]); \
+        a[s][i2] = chi_u32(b2[s], b3[s], b4[s]); \
+        a[s][i3] = chi_u32(b3[s], b4[s], b0[s]); \
+        a[s][i4] = chi_u32(b4[s], b0[s], b1[s]); \
+    }
+
+__device__ __forceinline__ void splat_idx8(
+    u64 val, const uint4 * __restrict__ kmask4, u32 lane8, u32 o[8])
+{
+    u32 byte_v = (u32)(val >> (lane8 << 3));
+    uint4 k0 = kmask4[lane8];
+    uint4 k1 = kmask4[8 + lane8];
+    o[0] = k0.x | (u32)(-(int)((byte_v >> 0) & 1u));
+    o[1] = k0.y | (u32)(-(int)((byte_v >> 1) & 1u));
+    o[2] = k0.z | (u32)(-(int)((byte_v >> 2) & 1u));
+    o[3] = k0.w | (u32)(-(int)((byte_v >> 3) & 1u));
+    o[4] = k1.x | (u32)(-(int)((byte_v >> 4) & 1u));
+    o[5] = k1.y | (u32)(-(int)((byte_v >> 5) & 1u));
+    o[6] = k1.z | (u32)(-(int)((byte_v >> 6) & 1u));
+    o[7] = k1.w | (u32)(-(int)((byte_v >> 7) & 1u));
+}
+
+__device__ __forceinline__ void load_sp8(
+    const uint4 * __restrict__ smem_sp4, int f, u32 lane8, u32 o[8])
+{
+    uint4 lo = smem_sp4[f * 16 + lane8];
+    uint4 hi = smem_sp4[f * 16 + 8 + lane8];
+    o[0] = lo.x; o[1] = lo.y; o[2] = lo.z; o[3] = lo.w;
+    o[4] = hi.x; o[5] = hi.y; o[6] = hi.z; o[7] = hi.w;
+}
+
+/* Extract bit 0 (mega-chunk 0) of bit-sliced node n[8][4] across the 8 threads of a
+ * quarter-warp and store directly into result_buf[slot * 4 .. slot * 4 + 3]. Thread lane8
+ * holds bits [8*lane8 .. 8*lane8+7] = byte lane8 of each little-endian u64 word. */
+__device__ __forceinline__ void store_mc0_node(
+    u64 * __restrict__ result_buf, u32 slot, const u32 n[8][4], u32 lane8)
+{
+    unsigned char *dst = (unsigned char *)(result_buf + (u64)slot * 4ULL);
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        u32 byte_val = ((n[0][w] & 1u) << 0) | ((n[1][w] & 1u) << 1)
+                     | ((n[2][w] & 1u) << 2) | ((n[3][w] & 1u) << 3)
+                     | ((n[4][w] & 1u) << 4) | ((n[5][w] & 1u) << 5)
+                     | ((n[6][w] & 1u) << 6) | ((n[7][w] & 1u) << 7);
+        dst[w * 8 + lane8] = (unsigned char)byte_val;
+    }
+}
+
+/* Untranspose one 64-bit Keccak lane across 32 mega-chunks within an 8-thread quarter-warp:
+ * thread lane8 receives out4[g] for mega-chunk k = g * 8 + lane8 (g in 0..3).
+ * All 32 warp lanes must participate. */
+__device__ __forceinline__ void untranspose8_u64(
+    const u32 v[8], u32 lane8, u32 qtr_in_warp, u64 out4[4])
+{
+    u32 shift = qtr_in_warp * 8u;
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        u32 my[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int k = g * 8 + j;
+            #pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                u32 b = (__ballot_sync(0xffffffffu, (v[s] >> k) & 1u) >> shift) & 0xffu;
+                if ((int)lane8 == j) my[s] = b;
+            }
+        }
+        u64 r = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i)
+            #pragma unroll
+            for (int s = 0; s < 8; ++s)
+                r |= ((u64)((my[s] >> i) & 1u) << (8 * i + s));
+        out4[g] = r;
+    }
+}
+
+/* Shared 8T Rounds 1..22 + partial Round 23 (early r0[5] SHFLs, column-order Theta, LOP3 iota). */
+__device__ __forceinline__ void keccak_8t_r1_to_r23(
+    u32 a[8][25], u32 n[8][4], const u32 * __restrict__ smem_rc1, const Idx7OnFly &li)
+{
+    u32 b0[8], b1[8], b2[8], b3[8], b4[8];
+    #pragma unroll 1
+    for (int r = 1; r < 23; ++r) {
+        {
+            u32 c[8][5];
+            u32 idx1 = li.get<1>();
+            u32 r0[5];
+            #pragma unroll
+            for (int x = 0; x < 5; ++x) {
+                c[7][x] = xor3_u32(xor3_u32(a[7][x], a[7][x + 5], a[7][x + 10]), a[7][x + 15], a[7][x + 20]);
+                r0[x] = shfl8(c[7][x], idx1);
+            }
+            #pragma unroll
+            for (int s = 0; s < 7; ++s)
+                #pragma unroll
+                for (int x = 0; x < 5; ++x)
+                    c[s][x] = xor3_u32(xor3_u32(a[s][x], a[s][x + 5], a[s][x + 10]), a[s][x + 15], a[s][x + 20]);
+            #pragma unroll
+            for (int x = 0; x < 5; ++x) {
+                int xp = (x + 4) % 5, xn = (x + 1) % 5;
+                #pragma unroll
+                for (int y = 0; y < 25; y += 5) {
+                    a[0][y + x] = xor3_u32(a[0][y + x], c[0][xp], r0[xn]);
+                    a[1][y + x] = xor3_u32(a[1][y + x], c[1][xp], c[0][xn]);
+                    a[2][y + x] = xor3_u32(a[2][y + x], c[2][xp], c[1][xn]);
+                    a[3][y + x] = xor3_u32(a[3][y + x], c[3][xp], c[2][xn]);
+                    a[4][y + x] = xor3_u32(a[4][y + x], c[4][xp], c[3][xn]);
+                    a[5][y + x] = xor3_u32(a[5][y + x], c[5][xp], c[4][xn]);
+                    a[6][y + x] = xor3_u32(a[6][y + x], c[6][xp], c[5][xn]);
+                    a[7][y + x] = xor3_u32(a[7][y + x], c[7][xp], c[6][xn]);
+                }
+            }
+        }
+        {
+            rol8_mat<0>(a, 0, b0, li); rol8_mat<44>(a, 6, b1, li); rol8_mat<43>(a, 12, b2, li); rol8_mat<21>(a, 18, b3, li); rol8_mat<14>(a, 24, b4, li);
+            CHI8_SET(a, 0, 6, 12, 18, 24, b0, b1, b2, b3, b4);
+            u32 l8 = li.lane8;
+            a[0][0] ^= smem_rc1[r * 32 + 0 * 8 + l8];
+            a[1][0] ^= smem_rc1[r * 32 + 1 * 8 + l8];
+            a[3][0] ^= smem_rc1[r * 32 + 2 * 8 + l8];
+            a[7][0] ^= smem_rc1[r * 32 + 3 * 8 + l8];
+
+            rol8_mat<28>(a, 3, b0, li); rol8_mat<20>(a, 9, b1, li); rol8_mat<3>(a, 10, b2, li); rol8_mat<45>(a, 16, b3, li); rol8_mat<61>(a, 22, b4, li);
+            CHI8_SET(a, 3, 9, 10, 16, 22, b0, b1, b2, b3, b4);
+            rol8_mat<1>(a, 1, b0, li); rol8_mat<6>(a, 7, b1, li); rol8_mat<25>(a, 13, b2, li); rol8_mat<8>(a, 19, b3, li); rol8_mat<18>(a, 20, b4, li);
+            CHI8_SET(a, 1, 7, 13, 19, 20, b0, b1, b2, b3, b4);
+            rol8_mat<27>(a, 4, b0, li); rol8_mat<36>(a, 5, b1, li); rol8_mat<10>(a, 11, b2, li); rol8_mat<15>(a, 17, b3, li); rol8_mat<56>(a, 23, b4, li);
+            CHI8_SET(a, 4, 5, 11, 17, 23, b0, b1, b2, b3, b4);
+            rol8_mat<62>(a, 2, b0, li); rol8_mat<55>(a, 8, b1, li); rol8_mat<39>(a, 14, b2, li); rol8_mat<41>(a, 15, b3, li); rol8_mat<2>(a, 21, b4, li);
+            CHI8_SET(a, 2, 8, 14, 15, 21, b0, b1, b2, b3, b4);
+        }
+        #pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            u32 t[25];
+            t[0]  = a[s][0];  t[1]  = a[s][6];  t[2]  = a[s][12]; t[3]  = a[s][18]; t[4]  = a[s][24];
+            t[5]  = a[s][3];  t[6]  = a[s][9];  t[7]  = a[s][10]; t[8]  = a[s][16]; t[9]  = a[s][22];
+            t[10] = a[s][1];  t[11] = a[s][7];  t[12] = a[s][13]; t[13] = a[s][19]; t[14] = a[s][20];
+            t[15] = a[s][4];  t[16] = a[s][5];  t[17] = a[s][11]; t[18] = a[s][17]; t[19] = a[s][23];
+            t[20] = a[s][2];  t[21] = a[s][8];  t[22] = a[s][14]; t[23] = a[s][15]; t[24] = a[s][21];
+            #pragma unroll
+            for (int k = 0; k < 25; ++k) a[s][k] = t[k];
+        }
+    }
+    /* Round 23 partial final round: only output lanes 0..3. */
+    {
+        u32 c[8][5];
+        #pragma unroll
+        for (int s = 0; s < 8; ++s)
+            #pragma unroll
+            for (int x = 0; x < 5; ++x)
+                c[s][x] = xor3_u32(xor3_u32(a[s][x], a[s][x + 5], a[s][x + 10]), a[s][x + 15], a[s][x + 20]);
+        u32 r0[5];
+        u32 idx1 = li.get<1>();
+        #pragma unroll
+        for (int x = 0; x < 5; ++x) r0[x] = shfl8(c[7][x], idx1);
+        u32 v[8];
+        auto lane_theta = [&](int idx, int rc, int rrot) {
+            v[0] = xor3_u32(a[0][idx], c[0][rc], r0[rrot]);
+            #pragma unroll
+            for (int s = 1; s < 8; ++s) v[s] = xor3_u32(a[s][idx], c[s][rc], c[s - 1][rrot]);
+        };
+        lane_theta(0, 4, 1);
+        #pragma unroll
+        for (int s = 0; s < 8; ++s) b0[s] = v[s];
+        lane_theta(6, 0, 2);  rol8_arr<44>(v, b1, li);
+        lane_theta(12, 1, 3); rol8_arr<43>(v, b2, li);
+        lane_theta(18, 2, 4); rol8_arr<21>(v, b3, li);
+        lane_theta(24, 3, 0); rol8_arr<14>(v, b4, li);
+        #pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            n[s][0] = chi_u32(b0[s], b1[s], b2[s]);
+            n[s][1] = chi_u32(b1[s], b2[s], b3[s]);
+            n[s][2] = chi_u32(b2[s], b3[s], b4[s]);
+            n[s][3] = chi_u32(b3[s], b4[s], b0[s]);
+        }
+        /* RC[23] = 0x8000000080008008ULL sets bit 3 (l8=0, s=3) and bits 15,31,63 (l8 in {1,3,7}, s=7). */
+        u32 l8 = threadIdx.x & 7u;
+        if (l8 == 0u) n[3][0] = ~n[3][0];
+        if ((0x8Au >> l8) & 1u) n[7][0] = ~n[7][0];
+    }
+}
+
+__device__ __forceinline__ void pair_r0_8t(
+    const u32 l[8][4], const u32 n[8][4], u32 a[8][25], const Idx7OnFly &li)
+{
+    u32 lane8 = li.lane8;
+    u32 m_one = (lane8 == 0u) ? 0xffffffffu : 0u;
+    u32 m_pad = (lane8 == 7u) ? 0xffffffffu : 0u;
+    u32 c[8][5], d[8][5], tmp[8], b0[8], b1[8], b2[8], b3[8], b4[8];
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        c[s][0] = l[s][0] ^ n[s][1]; c[s][1] = l[s][1] ^ n[s][2];
+        c[s][2] = l[s][2] ^ n[s][3]; c[s][3] = l[s][3]; c[s][4] = n[s][0];
+    }
+    c[7][1] ^= m_pad; c[0][3] ^= m_one;
+    u32 idx1 = li.get<1>();
+    #pragma unroll
+    for (int x = 0; x < 5; ++x) {
+        int xp = (x + 4) % 5, xn = (x + 1) % 5;
+        d[0][x] = c[0][xp] ^ shfl8(c[7][xn], idx1);
+        #pragma unroll
+        for (int s = 1; s < 8; ++s) d[s][x] = c[s][xp] ^ c[s - 1][xn];
+    }
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) b0[s] = l[s][0] ^ d[s][0];
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) tmp[s] = n[s][2] ^ d[s][1]; rol8_arr<44>(tmp, b1, li);
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) tmp[s] = d[s][2];           rol8_arr<43>(tmp, b2, li);
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) tmp[s] = d[s][3];           rol8_arr<21>(tmp, b3, li);
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) tmp[s] = d[s][4];           rol8_arr<14>(tmp, b4, li);
+    CHI8_SET(a, 0, 1, 2, 3, 4, b0, b1, b2, b3, b4); a[0][0] ^= m_one;
+
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) tmp[s] = l[s][3] ^ d[s][3]; rol8_arr<28>(tmp, b0, li);
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) tmp[s] = d[s][4];           rol8_arr<20>(tmp, b1, li);
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) tmp[s] = d[s][0];           rol8_arr<3>(tmp,  b2, li);
+    #pragma unroll
+    for (int s = 0; s < 7; ++s) tmp[s] = d[s][1]; tmp[7] = d[7][1] ^ m_pad;
+    rol8_arr<45>(tmp, b3, li);
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) tmp[s] = d[s][2];           rol8_arr<61>(tmp, b4, li);
+    CHI8_SET(a, 5, 6, 7, 8, 9, b0, b1, b2, b3, b4);
+
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) tmp[s] = l[s][1] ^ d[s][1]; rol8_arr<1>(tmp,  b0, li);
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) tmp[s] = n[s][3] ^ d[s][2]; rol8_arr<6>(tmp,  b1, li);
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) tmp[s] = d[s][3];           rol8_arr<25>(tmp, b2, li);
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) tmp[s] = d[s][4];           rol8_arr<8>(tmp,  b3, li);
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) tmp[s] = d[s][0];           rol8_arr<18>(tmp, b4, li);
+    CHI8_SET(a, 10, 11, 12, 13, 14, b0, b1, b2, b3, b4);
+
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) tmp[s] = n[s][0] ^ d[s][4]; rol8_arr<27>(tmp, b0, li);
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) tmp[s] = n[s][1] ^ d[s][0]; rol8_arr<36>(tmp, b1, li);
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) tmp[s] = d[s][1];           rol8_arr<10>(tmp, b2, li);
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) tmp[s] = d[s][2];           rol8_arr<15>(tmp, b3, li);
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) tmp[s] = d[s][3];           rol8_arr<56>(tmp, b4, li);
+    CHI8_SET(a, 15, 16, 17, 18, 19, b0, b1, b2, b3, b4);
+
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) tmp[s] = l[s][2] ^ d[s][2]; rol8_arr<62>(tmp, b0, li);
+    tmp[0] = d[0][3] ^ m_one;
+    #pragma unroll
+    for (int s = 1; s < 8; ++s) tmp[s] = d[s][3];           rol8_arr<55>(tmp, b1, li);
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) tmp[s] = d[s][4];           rol8_arr<39>(tmp, b2, li);
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) tmp[s] = d[s][0];           rol8_arr<41>(tmp, b3, li);
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) tmp[s] = d[s][1];           rol8_arr<2>(tmp,  b4, li);
+    CHI8_SET(a, 20, 21, 22, 23, 24, b0, b1, b2, b3, b4);
+}
+
+/* 8-thread quarter-warp zero-transpose mega-chunk subtree kernel (subh in 1..6,
+ * depth >= subh + 5, mc_shift = depth - 5, blockDim.x == 128, dynamic smem =
+ * subh * 32 * 128 * 4 B, static smem = 9,472 B). Bit k in 0..31 of each u32 word
+ * represents mega-chunk k (leaves [(k << mc_shift) .. ((k+1) << mc_shift) - 1]).
+ * Warp-uniform exit guard ensures all 32 warp lanes participate in shfl8. */
+extern "C" __global__ void __launch_bounds__(128, 2)
+subtree_8t_megachunk(const SecretPre sp, u32 * __restrict__ out_bs,
+                     u32 base_m, u32 count_m, u32 subh, u32 mc_shift)
+{
+    constexpr u32 BLK = 128;
+    __shared__ u32   smem_rc1[24 * 32];  /* packed slices {0, 1, 3, 7}: 3,072 B */
+    __shared__ uint4 smem_sp4[23 * 16];  /* LDS.128 SecretPre + LEAF_DOMAIN: 5,888 B */
+    __shared__ uint4 smem_km_sec[16];    /* mega-chunk secret k-mask: 256 B */
+    __shared__ uint4 smem_km_lf[16];     /* mega-chunk leaf k-mask: 256 B */
+    extern __shared__ u32 smem_stack[];
+
+    {
+        u32 tid = threadIdx.x;
+        constexpr int S_MAP[4] = {0, 1, 3, 7};
+        for (u32 idx = tid; idx < 24u * 32u; idx += BLK) {
+            u32 r = idx >> 5, rem = idx & 31u, k = rem >> 3, l = rem & 7u;
+            u32 bit = (u32)((c_rc[r] >> (8u * l + (u32)S_MAP[k])) & 1ULL);
+            smem_rc1[idx] = bit ? 0xffffffffu : 0u;
+        }
+        for (u32 idx = tid; idx < 23u * 16u; idx += BLK) {
+            u32 f = idx >> 4, rem = idx & 15u, hi = rem >> 3, l = rem & 7u;
+            u64 v = secret_pre_field(sp, f);
+            u32 b0 = 8u * l + hi * 4u;
+            smem_sp4[idx] = make_uint4(
+                (u32)(-(int)((v >> (b0 + 0u)) & 1ULL)),
+                (u32)(-(int)((v >> (b0 + 1u)) & 1ULL)),
+                (u32)(-(int)((v >> (b0 + 2u)) & 1ULL)),
+                (u32)(-(int)((v >> (b0 + 3u)) & 1ULL)));
+        }
+        if (tid < 16u) {
+            u32 hi = tid >> 3, l = tid & 7u;
+            int b0 = (int)(8u * l + hi * 4u);
+            int ks = (int)mc_shift + 16, kl = (int)mc_shift;
+            smem_km_sec[tid] = make_uint4(
+                k_bit_mask_init(b0 + 0 - ks), k_bit_mask_init(b0 + 1 - ks),
+                k_bit_mask_init(b0 + 2 - ks), k_bit_mask_init(b0 + 3 - ks));
+            smem_km_lf[tid] = make_uint4(
+                k_bit_mask_init(b0 + 0 - kl), k_bit_mask_init(b0 + 1 - kl),
+                k_bit_mask_init(b0 + 2 - kl), k_bit_mask_init(b0 + 3 - kl));
+        }
+    }
+    __syncthreads();
+
+    u32 q_idx = blockIdx.x * (BLK >> 3) + (threadIdx.x >> 3);
+    if ((q_idx & ~3u) >= count_m) return;
+
+    u32 nleaves = 1u << subh;
+    u32 n[8][4];
+
+    for (u32 i = 0; i < nleaves; ++i) {
+        u32 merges = (u32)__ffs(~i) - 1u;
+        if (merges > subh) merges = subh;
+        u32 total_phases = 2u + merges;
+
+        for (u32 ph = 0; ph < total_phases; ++ph) {
+            u32 a[8][25];
+            Idx7OnFly li;
+            li.init(threadIdx.x & 7u);
+
+            if (ph == 0u) {
+                u32 lane8 = li.lane8;
+                u32 q_cur = blockIdx.x * (BLK >> 3) + (threadIdx.x >> 3);
+                u64 m_cur = (u64)base_m + (u64)((q_cur < count_m) ? q_cur : 0u);
+                u64 base_idx = (m_cur << subh) + (u64)i;
+                u32 idx_sh[8];
+                splat_idx8(base_idx << 16, smem_km_sec, lane8, idx_sh);
+                u32 s5[8], c0[8], d1[8], d4[8], tmp[8], spv[8], b0[8], b1[8], b2[8], b3[8], b4[8];
+                load_sp8(smem_sp4, 4, lane8, spv);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) s5[s] = spv[s] ^ idx_sh[s];
+                load_sp8(smem_sp4, 0, lane8, spv);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) c0[s] = spv[s] ^ s5[s];
+                load_sp8(smem_sp4, 7, lane8, spv);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) d1[s] = s5[s] ^ spv[s];
+                u32 c0r0 = shfl8(c0[7], li.get<1>());
+                load_sp8(smem_sp4, 2, lane8, spv);
+                d4[0] = spv[0] ^ c0r0;
+                #pragma unroll
+                for (int s = 1; s < 8; ++s) d4[s] = spv[s] ^ c0[s - 1];
+
+                load_sp8(smem_sp4, 8, lane8, b0);
+                load_sp8(smem_sp4, 5, lane8, spv);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = spv[s] ^ d1[s];
+                rol8_arr<44>(tmp, b1, li);
+                load_sp8(smem_sp4, 9, lane8, b2);
+                load_sp8(smem_sp4, 10, lane8, b3);
+                rol8_arr<14>(d4, b4, li);
+                CHI8_SET(a, 0, 1, 2, 3, 4, b0, b1, b2, b3, b4);
+                if (lane8 == 0u) a[0][0] = ~a[0][0];
+
+                load_sp8(smem_sp4, 11, lane8, b0);
+                rol8_arr<20>(d4, b1, li);
+                load_sp8(smem_sp4, 12, lane8, b2);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = d1[s];
+                if (lane8 == 7u) tmp[7] = ~tmp[7];
+                rol8_arr<45>(tmp, b3, li);
+                load_sp8(smem_sp4, 13, lane8, b4);
+                CHI8_SET(a, 5, 6, 7, 8, 9, b0, b1, b2, b3, b4);
+
+                load_sp8(smem_sp4, 1, lane8, spv);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = spv[s] ^ d1[s];
+                rol8_arr<1>(tmp, b0, li);
+                load_sp8(smem_sp4, 14, lane8, b1);
+                load_sp8(smem_sp4, 15, lane8, b2);
+                rol8_arr<8>(d4, b3, li);
+                load_sp8(smem_sp4, 16, lane8, b4);
+                CHI8_SET(a, 10, 11, 12, 13, 14, b0, b1, b2, b3, b4);
+
+                load_sp8(smem_sp4, 3, lane8, spv);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = spv[s] ^ d4[s];
+                rol8_arr<27>(tmp, b0, li);
+                load_sp8(smem_sp4, 6, lane8, spv);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = s5[s] ^ spv[s];
+                rol8_arr<36>(tmp, b1, li);
+                rol8_arr<10>(d1, b2, li);
+                load_sp8(smem_sp4, 17, lane8, b3);
+                load_sp8(smem_sp4, 18, lane8, b4);
+                CHI8_SET(a, 15, 16, 17, 18, 19, b0, b1, b2, b3, b4);
+
+                load_sp8(smem_sp4, 19, lane8, b0);
+                load_sp8(smem_sp4, 20, lane8, b1);
+                rol8_arr<39>(d4, b2, li);
+                load_sp8(smem_sp4, 21, lane8, b3);
+                rol8_arr<2>(d1, b4, li);
+                CHI8_SET(a, 20, 21, 22, 23, 24, b0, b1, b2, b3, b4);
+            } else if (ph == 1u) {
+                u32 lane8 = li.lane8;
+                u32 q_cur = blockIdx.x * (BLK >> 3) + (threadIdx.x >> 3);
+                u64 m_cur = (u64)base_m + (u64)((q_cur < count_m) ? q_cur : 0u);
+                u64 base_idx = (m_cur << subh) + (u64)i;
+                u32 s5[8];
+                splat_idx8(base_idx, smem_km_lf, lane8, s5);
+                u32 ld[8];
+                load_sp8(smem_sp4, 22, lane8, ld);
+                u32 m_one = (lane8 == 0u) ? 0xffffffffu : 0u;
+                u32 m_pad = (lane8 == 7u) ? 0xffffffffu : 0u;
+                u32 c[8][5], d[8][5], tmp[8], b0[8], b1[8], b2[8], b3[8], b4[8];
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) {
+                    c[s][0] = ld[s] ^ s5[s]; c[s][1] = n[s][0];
+                    c[s][2] = n[s][1]; c[s][3] = n[s][2]; c[s][4] = n[s][3];
+                }
+                c[0][1] ^= m_one; c[7][1] ^= m_pad;
+                u32 idx1 = li.get<1>();
+                #pragma unroll
+                for (int x = 0; x < 5; ++x) {
+                    int xp = (x + 4) % 5, xn = (x + 1) % 5;
+                    d[0][x] = c[0][xp] ^ shfl8(c[7][xn], idx1);
+                    #pragma unroll
+                    for (int s = 1; s < 8; ++s) d[s][x] = c[s][xp] ^ c[s - 1][xn];
+                }
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) b0[s] = ld[s] ^ d[s][0];
+                tmp[0] = d[0][1] ^ m_one;
+                #pragma unroll
+                for (int s = 1; s < 8; ++s) tmp[s] = d[s][1];
+                rol8_arr<44>(tmp, b1, li);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = d[s][2]; rol8_arr<43>(tmp, b2, li);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = d[s][3]; rol8_arr<21>(tmp, b3, li);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = d[s][4]; rol8_arr<14>(tmp, b4, li);
+                CHI8_SET(a, 0, 1, 2, 3, 4, b0, b1, b2, b3, b4); a[0][0] ^= m_one;
+
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = n[s][2] ^ d[s][3]; rol8_arr<28>(tmp, b0, li);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = d[s][4];           rol8_arr<20>(tmp, b1, li);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = d[s][0];           rol8_arr<3>(tmp,  b2, li);
+                #pragma unroll
+                for (int s = 0; s < 7; ++s) tmp[s] = d[s][1]; tmp[7] = d[7][1] ^ m_pad;
+                rol8_arr<45>(tmp, b3, li);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = d[s][2];           rol8_arr<61>(tmp, b4, li);
+                CHI8_SET(a, 5, 6, 7, 8, 9, b0, b1, b2, b3, b4);
+
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = n[s][0] ^ d[s][1]; rol8_arr<1>(tmp,  b0, li);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = d[s][2];           rol8_arr<6>(tmp,  b1, li);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = d[s][3];           rol8_arr<25>(tmp, b2, li);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = d[s][4];           rol8_arr<8>(tmp,  b3, li);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = d[s][0];           rol8_arr<18>(tmp, b4, li);
+                CHI8_SET(a, 10, 11, 12, 13, 14, b0, b1, b2, b3, b4);
+
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = n[s][3] ^ d[s][4]; rol8_arr<27>(tmp, b0, li);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = s5[s]   ^ d[s][0]; rol8_arr<36>(tmp, b1, li);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = d[s][1];           rol8_arr<10>(tmp, b2, li);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = d[s][2];           rol8_arr<15>(tmp, b3, li);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = d[s][3];           rol8_arr<56>(tmp, b4, li);
+                CHI8_SET(a, 15, 16, 17, 18, 19, b0, b1, b2, b3, b4);
+
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = n[s][1] ^ d[s][2]; rol8_arr<62>(tmp, b0, li);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = d[s][3];           rol8_arr<55>(tmp, b1, li);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = d[s][4];           rol8_arr<39>(tmp, b2, li);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = d[s][0];           rol8_arr<41>(tmp, b3, li);
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) tmp[s] = d[s][1];           rol8_arr<2>(tmp,  b4, li);
+                CHI8_SET(a, 20, 21, 22, 23, 24, b0, b1, b2, b3, b4);
+            } else {
+                u32 j = ph - 2u;
+                u32 base_sm = (j * 32u) * BLK + threadIdx.x;
+                u32 l[8][4];
+                #pragma unroll
+                for (int w = 0; w < 4; ++w)
+                    #pragma unroll
+                    for (int s = 0; s < 8; ++s) l[s][w] = smem_stack[base_sm + (w * 8 + s) * BLK];
+                pair_r0_8t(l, n, a, li);
+            }
+            keccak_8t_r1_to_r23(a, n, smem_rc1, li);
+        }
+        if (merges < subh) {
+            u32 base_sm = (merges * 32u) * BLK + threadIdx.x;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w)
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) smem_stack[base_sm + (w * 8 + s) * BLK] = n[s][w];
+        }
+    }
+
+    /* Direct coalesced bit-sliced write: out_bs[m * 256 + (w*8 + s)*8 + lane8] (zero untranspose). */
+    u32 q_out = blockIdx.x * (BLK >> 3) + (threadIdx.x >> 3);
+    if (q_out < count_m) {
+        u32 lane8 = threadIdx.x & 7u;
+        u64 m_out = (u64)base_m + (u64)q_out;
+        u32 *dst = out_bs + (m_out << 8) + lane8;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w)
+            #pragma unroll
+            for (int s = 0; s < 8; ++s)
+                dst[(w * 8 + s) * 8] = n[s][w];
+    }
+}
+
+/* 8-thread quarter-warp multi-level bit-sliced reducer (r_lvl in 1..5, blockDim.x == 128,
+ * dynamic smem = r_lvl * 32 * 128 * 4 B, static smem = 3,072 B). Reduces out_m << r_lvl
+ * bit-sliced entries to out_m entries, recording mega-chunk 0's FirstSubtree (when
+ * level_base == 0) and Siblings[level_base + j] directly into result_buf. */
+extern "C" __global__ void __launch_bounds__(128, 2)
+reduce_8t_bitsliced(const u32 * __restrict__ in_bs, u32 * __restrict__ out_bs,
+                    u64 * __restrict__ result_buf, u32 out_m, u32 level_base, u32 r_lvl)
+{
+    constexpr u32 BLK = 128;
+    __shared__ u32 smem_rc1[24 * 32];
+    extern __shared__ u32 smem_st[];
+    {
+        u32 tid = threadIdx.x;
+        constexpr int S_MAP[4] = {0, 1, 3, 7};
+        for (u32 idx = tid; idx < 24u * 32u; idx += BLK) {
+            u32 r = idx >> 5, rem = idx & 31u, k = rem >> 3, l = rem & 7u;
+            smem_rc1[idx] = (u32)(-(int)((c_rc[r] >> (8u * l + (u32)S_MAP[k])) & 1ULL));
+        }
+    }
+    __syncthreads();
+
+    u32 m_out = blockIdx.x * (BLK >> 3) + (threadIdx.x >> 3);
+    if ((m_out & ~3u) >= out_m) return;
+    u32 safe_m = (m_out < out_m) ? m_out : 0u;
+
+    u32 n_in = 1u << r_lvl;
+    u32 n[8][4];
+
+    for (u32 i = 0; i < n_in; ++i) {
+        {
+            u32 lane8 = threadIdx.x & 7u;
+            u64 m_in = ((u64)safe_m << r_lvl) + (u64)i;
+            const u32 *src = in_bs + (m_in << 8) + lane8;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w)
+                #pragma unroll
+                for (int s = 0; s < 8; ++s)
+                    n[s][w] = src[(w * 8 + s) * 8];
+            if (m_out == 0u && level_base == 0u && i == 0u) {
+                store_mc0_node(result_buf, 0u, n, lane8);
+            }
+        }
+        u32 merges = (u32)__ffs(~i) - 1u;
+        if (merges > r_lvl) merges = r_lvl;
+
+        for (u32 j = 0; j < merges; ++j) {
+            if (m_out == 0u && i == (2u << j) - 1u) {
+                store_mc0_node(result_buf, 1u + level_base + j, n, threadIdx.x & 7u);
+            }
+            u32 a[8][25];
+            Idx7OnFly li;
+            li.init(threadIdx.x & 7u);
+            u32 base_sm = (j * 32u) * BLK + threadIdx.x;
+            u32 l[8][4];
+            #pragma unroll
+            for (int w = 0; w < 4; ++w)
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) l[s][w] = smem_st[base_sm + (w * 8 + s) * BLK];
+            pair_r0_8t(l, n, a, li);
+            keccak_8t_r1_to_r23(a, n, smem_rc1, li);
+        }
+        if (merges < r_lvl) {
+            u32 base_sm = (merges * 32u) * BLK + threadIdx.x;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w)
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) smem_st[base_sm + (w * 8 + s) * BLK] = n[s][w];
+        }
+    }
+
+    if (m_out < out_m) {
+        u32 lane8 = threadIdx.x & 7u;
+        u32 *dst = out_bs + ((u64)m_out << 8) + lane8;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w)
+            #pragma unroll
+            for (int s = 0; s < 8; ++s)
+                dst[(w * 8 + s) * 8] = n[s][w];
+    }
+}
+
+/* Single-warp (blockDim.x == 32) final 8T bit-sliced reducer + top-32 reduction
+ * (r_lvl in 0..5, dynamic smem = r_lvl * 32 * 32 * 4 B, static smem = 4,096 B).
+ * Reduces 2^r_lvl bit-sliced entries to 1, records FirstSubtree (when level_base == 0)
+ * and Siblings[level_base .. level_base + r_lvl - 1], untransposes the 32 mega-chunk
+ * roots into smem_top[32], and reduces the top 5 levels to write the final 5 Siblings
+ * and Root into result_buf. All 32 warp lanes execute identically for shfl8/ballot safety. */
+extern "C" __global__ void __launch_bounds__(32, 1)
+reduce_8t_bitsliced_final(const u32 * __restrict__ in_bs, u64 * __restrict__ result_buf,
+                          u32 level_base, u32 r_lvl)
+{
+    constexpr u32 BLK = 32;
+    __shared__ u32 smem_rc1[24 * 32];
+    __shared__ u64 smem_top[32][4];
+    extern __shared__ u32 smem_st[];
+
+    u32 tid = threadIdx.x;
+    u32 lane8 = tid & 7u;
+    u32 qtr = (tid >> 3) & 3u;
+    {
+        constexpr int S_MAP[4] = {0, 1, 3, 7};
+        for (u32 idx = tid; idx < 24u * 32u; idx += BLK) {
+            u32 r = idx >> 5, rem = idx & 31u, k = rem >> 3, l = rem & 7u;
+            smem_rc1[idx] = (u32)(-(int)((c_rc[r] >> (8u * l + (u32)S_MAP[k])) & 1ULL));
+        }
+    }
+    __syncthreads();
+
+    u32 n_in = 1u << r_lvl;
+    u32 n[8][4];
+
+    for (u32 i = 0; i < n_in; ++i) {
+        {
+            const u32 *src = in_bs + ((u64)i << 8) + lane8;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w)
+                #pragma unroll
+                for (int s = 0; s < 8; ++s)
+                    n[s][w] = src[(w * 8 + s) * 8];
+            if (qtr == 0u && level_base == 0u && i == 0u) {
+                store_mc0_node(result_buf, 0u, n, lane8);
+            }
+        }
+        u32 merges = (u32)__ffs(~i) - 1u;
+        if (merges > r_lvl) merges = r_lvl;
+
+        for (u32 j = 0; j < merges; ++j) {
+            if (qtr == 0u && i == (2u << j) - 1u) {
+                store_mc0_node(result_buf, 1u + level_base + j, n, lane8);
+            }
+            u32 a[8][25];
+            Idx7OnFly li;
+            li.init(lane8);
+            u32 base_sm = (j * 32u) * BLK + tid;
+            u32 l[8][4];
+            #pragma unroll
+            for (int w = 0; w < 4; ++w)
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) l[s][w] = smem_st[base_sm + (w * 8 + s) * BLK];
+            pair_r0_8t(l, n, a, li);
+            keccak_8t_r1_to_r23(a, n, smem_rc1, li);
+        }
+        if (merges < r_lvl) {
+            u32 base_sm = (merges * 32u) * BLK + tid;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w)
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) smem_st[base_sm + (w * 8 + s) * BLK] = n[s][w];
+        }
+    }
+
+    u64 out_w[4][4];
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        u32 vw[8] = {n[0][w], n[1][w], n[2][w], n[3][w], n[4][w], n[5][w], n[6][w], n[7][w]};
+        untranspose8_u64(vw, lane8, qtr, out_w[w]);
+    }
+    if (qtr == 0u) {
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            u32 k = (u32)(g * 8) + lane8;
+            smem_top[k][0] = out_w[0][g];
+            smem_top[k][1] = out_w[1][g];
+            smem_top[k][2] = out_w[2][g];
+            smem_top[k][3] = out_w[3][g];
+        }
+    }
+    __syncthreads();
+
+    /* Reduce the 32 mega-chunk roots across the final 5 levels, storing Siblings and Root. */
+    u32 top_base = level_base + r_lvl;
+    u32 cur_n = 32u;
+    for (u32 step = 0; step < 5u; ++step) {
+        if (tid == 0u) {
+            store_node(result_buf, 1u + top_base + step, smem_top[1]);
+        }
+        cur_n >>= 1;
+        u64 o[4];
+        if (tid < cur_n) {
+            hash_pair<1>(smem_top[2u * tid], smem_top[2u * tid + 1u], o);
+        }
+        __syncthreads();
+        if (tid < cur_n) {
+            smem_top[tid][0] = o[0]; smem_top[tid][1] = o[1];
+            smem_top[tid][2] = o[2]; smem_top[tid][3] = o[3];
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        store_node(result_buf, 1u + top_base + 5u, smem_top[0]);
+    }
+}
+
+#undef CHI8_SET
 
 /* Vectorized full-unroll pair reduction (128-bit uint4 loads/stores). */
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
