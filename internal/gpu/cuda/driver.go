@@ -30,17 +30,22 @@ type driver struct {
 	cuDeviceGet               func(device *int32, ordinal int32) cuResult
 	cuDeviceGetName           func(name *byte, length int32, device int32) cuResult
 	cuDeviceTotalMem          func(bytes *uintptr, device int32) cuResult
+	cuDeviceGetAttribute      func(value *int32, attrib int32, device int32) cuResult
 	cuDevicePrimaryCtxRetain  func(context *uintptr, device int32) cuResult
 	cuDevicePrimaryCtxRelease func(device int32) cuResult
 	cuCtxSetCurrent           func(context uintptr) cuResult
-	cuCtxSynchronize          func() cuResult
 	cuModuleLoadData          func(module *uintptr, image *byte) cuResult
 	cuModuleUnload            func(module uintptr) cuResult
 	cuModuleGetFunction       func(function *uintptr, module uintptr, name string) cuResult
+	cuFuncGetAttribute        func(value *int32, attrib int32, function uintptr) cuResult
+	cuFuncSetAttribute        func(function uintptr, attrib int32, value int32) cuResult
 	cuMemAlloc                func(pointer *uint64, size uintptr) cuResult
 	cuMemFree                 func(pointer uint64) cuResult
-	cuMemcpyHtoD              func(dst uint64, src *uint64, size uintptr) cuResult
-	cuMemcpyDtoH              func(dst *uint64, src uint64, size uintptr) cuResult
+	cuStreamCreate            func(stream *uintptr, flags uint32) cuResult
+	cuStreamDestroy           func(stream uintptr) cuResult
+	cuStreamSynchronize       func(stream uintptr) cuResult
+	cuMemcpyHtoDAsync         func(dst uint64, src *uint64, size uintptr, stream uintptr) cuResult
+	cuMemcpyDtoHAsync         func(dst *uint64, src uint64, size uintptr, stream uintptr) cuResult
 	cuLaunchKernel            func(function uintptr, gridX, gridY, gridZ, blockX, blockY, blockZ,
 		sharedMemory uint32, stream uintptr, params, extra *unsafe.Pointer) cuResult
 	cuGetErrorName   func(rc cuResult, name **byte) cuResult
@@ -61,17 +66,22 @@ func (d *driver) symbols() []symbol {
 		{&d.cuDeviceGet, "cuDeviceGet"},
 		{&d.cuDeviceGetName, "cuDeviceGetName"},
 		{&d.cuDeviceTotalMem, "cuDeviceTotalMem_v2"},
+		{&d.cuDeviceGetAttribute, "cuDeviceGetAttribute"},
 		{&d.cuDevicePrimaryCtxRetain, "cuDevicePrimaryCtxRetain"},
 		{&d.cuDevicePrimaryCtxRelease, "cuDevicePrimaryCtxRelease_v2"},
 		{&d.cuCtxSetCurrent, "cuCtxSetCurrent"},
-		{&d.cuCtxSynchronize, "cuCtxSynchronize"},
 		{&d.cuModuleLoadData, "cuModuleLoadData"},
 		{&d.cuModuleUnload, "cuModuleUnload"},
 		{&d.cuModuleGetFunction, "cuModuleGetFunction"},
+		{&d.cuFuncGetAttribute, "cuFuncGetAttribute"},
+		{&d.cuFuncSetAttribute, "cuFuncSetAttribute"},
 		{&d.cuMemAlloc, "cuMemAlloc_v2"},
 		{&d.cuMemFree, "cuMemFree_v2"},
-		{&d.cuMemcpyHtoD, "cuMemcpyHtoD_v2"},
-		{&d.cuMemcpyDtoH, "cuMemcpyDtoH_v2"},
+		{&d.cuStreamCreate, "cuStreamCreate"},
+		{&d.cuStreamDestroy, "cuStreamDestroy_v2"},
+		{&d.cuStreamSynchronize, "cuStreamSynchronize"},
+		{&d.cuMemcpyHtoDAsync, "cuMemcpyHtoDAsync_v2"},
+		{&d.cuMemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2"},
 		{&d.cuLaunchKernel, "cuLaunchKernel"},
 		{&d.cuGetErrorName, "cuGetErrorName"},
 		{&d.cuGetErrorString, "cuGetErrorString"},
