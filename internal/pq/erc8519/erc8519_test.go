@@ -18,9 +18,12 @@ const (
 	testSalt     = "d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"
 	testIV       = "264daa3f303d7259501c93d997d84fe6"
 	testSecret   = "78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1"
-	testPubkey   = "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04"
+	testPubkey   = "eda7887e252e0ac24496efa34f3c18c114bbfc26aaa7f6f59ae068728855cde9f690a569"
 	testPath     = "m/5326/3600/1/0/0"
 )
+
+// testLeaves are the leaves testPubkey is the public key of testSecret over.
+var testLeaves = xmss.Range{First: 0, Last: 15}
 
 func mustHex(t *testing.T, s string) []byte {
 	t.Helper()
@@ -76,7 +79,7 @@ func TestKeystoreVectors(t *testing.T) {
 
 	password := mustHex(t, testPassword)
 	secret := [32]byte(mustHex(t, testSecret))
-	pubkey := [32]byte(mustHex(t, testPubkey))
+	pubkey := [xmss.PublicKeySize]byte(mustHex(t, testPubkey))
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -105,11 +108,11 @@ func TestKeystoreVectors(t *testing.T) {
 			assert.Equal(t, want, string(data))
 
 			// With leanXMSS support this also checks the public key of the seed.
-			got, err := Decrypt(data, password)
+			got, err := Decrypt(data, password, testLeaves)
 			require.NoError(t, err)
 			assert.Equal(t, secret, got)
 
-			got, err = Decrypt(data, []byte("wrong"))
+			got, err = Decrypt(data, []byte("wrong"), testLeaves)
 			require.ErrorIs(t, err, ErrInvalidPassword)
 			assert.Equal(t, [32]byte{}, got)
 
@@ -123,7 +126,7 @@ func TestKeystoreVectors(t *testing.T) {
 				data, err := json.Marshal(ks)
 				require.NoError(t, err)
 
-				got, err := Decrypt(data, password)
+				got, err := Decrypt(data, password, testLeaves)
 				require.EqualError(t, err,
 					"the public key of the decrypted seed is not the keystore's")
 				assert.Equal(t, [32]byte{}, got)
@@ -146,7 +149,7 @@ func TestPBKDF2(t *testing.T) {
 
 func TestNew(t *testing.T) {
 	secret := [32]byte(mustHex(t, testSecret))
-	pubkey := [32]byte(mustHex(t, testPubkey))
+	pubkey := [xmss.PublicKeySize]byte(mustHex(t, testPubkey))
 	path := erc8517.AccountPath(1, erc8517.RoleValidator, 0)
 
 	ks, err := New(secret, "password", pubkey, path)
@@ -181,7 +184,7 @@ func TestNew(t *testing.T) {
 	data, err := json.Marshal(ks)
 	require.NoError(t, err)
 
-	got, err := Decrypt(data, []byte("password"))
+	got, err := Decrypt(data, []byte("password"), testLeaves)
 	require.NoError(t, err)
 	assert.Equal(t, secret, got)
 }
@@ -290,7 +293,7 @@ func TestEncryptRejects(t *testing.T) {
 				useIV = tt.iv
 			}
 
-			ks, err := Encrypt([32]byte{1}, []byte("password"), kdf, useIV, [32]byte{2},
+			ks, err := Encrypt([32]byte{1}, []byte("password"), kdf, useIV, [xmss.PublicKeySize]byte{2},
 				testPath, uuid.Nil, "")
 			require.EqualError(t, err, tt.wantErr)
 			assert.Nil(t, ks)
@@ -385,7 +388,7 @@ func TestDecryptRejects(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ks, err := Encrypt([32]byte{1}, []byte("password"), fastKDF(t), mustHex(t, testIV),
-				[32]byte{2}, testPath, uuid.Nil, "")
+				[xmss.PublicKeySize]byte{2}, testPath, uuid.Nil, "")
 			require.NoError(t, err)
 
 			tt.mutate(ks)
@@ -393,14 +396,14 @@ func TestDecryptRejects(t *testing.T) {
 			data, err := json.Marshal(ks)
 			require.NoError(t, err)
 
-			got, err := Decrypt(data, []byte("password"))
+			got, err := Decrypt(data, []byte("password"), testLeaves)
 			require.EqualError(t, err, tt.wantErr)
 			assert.Equal(t, [32]byte{}, got)
 		})
 	}
 
 	t.Run("not json", func(t *testing.T) {
-		_, err := Decrypt([]byte("{"), []byte("password"))
+		_, err := Decrypt([]byte("{"), []byte("password"), testLeaves)
 		require.ErrorContains(t, err, "failed to decode the keystore: ")
 	})
 }

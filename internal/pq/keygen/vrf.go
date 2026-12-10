@@ -4,153 +4,107 @@ import (
 	"context"
 	"fmt"
 	"sync/atomic"
-	"time"
 
 	"github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/erc8517"
-	"github.com/ethpandaops/eth2-val-tools/internal/pq/vrf"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq/leanvrf"
 )
 
-// vrfStage hashes the VRF tree of every account of a config: it writes the tree state
-// to the state file and the root to the key file. An account whose state record has a
-// root is not hashed again.
+// vrfProgressStep is the number of VRF keys between two progress lines.
+const vrfProgressStep = 100
+
+// vrfStage builds the VRF key of every account of a config: it writes the root and the
+// cache of the key to the state file, and the root to the key file. An account whose
+// state record has a root is not built again.
 type vrfStage struct {
-	log     logrus.FieldLogger
-	cfg     Config
-	hashers []vrf.Hasher // at least one
-	keys    *recordFile
-	states  *recordFile
+	log    logrus.FieldLogger
+	cfg    Config
+	keys   *recordFile
+	states *recordFile
 }
 
-// vrfProgress is what the hasher goroutines of one run count together.
-type vrfProgress struct {
-	begin  time.Time
-	done   atomic.Uint64 // accounts that have their root in the key file
-	hashed atomic.Uint64 // of those, the accounts whose tree was hashed in this run
-}
-
-// run hands the accounts out to one goroutine per hasher. The first error stops all
-// of them; when ctx is cancelled the stage returns ctx.Err().
+// run builds the keys, Config.MaxParallel at a time. When ctx is cancelled it lets the
+// keys in the making finish, starts no other and returns ctx.Err().
 func (s *vrfStage) run(ctx context.Context) error {
+	count := s.cfg.AccountMax - s.cfg.AccountMin
+
 	g, gctx := errgroup.WithContext(ctx)
-	accounts := make(chan uint64)
-	progress := &vrfProgress{begin: time.Now()}
+	g.SetLimit(s.cfg.MaxParallel)
 
-	g.Go(func() error {
-		defer close(accounts)
+	var done atomic.Uint64
 
-		for account := s.cfg.AccountMin; account < s.cfg.AccountMax; account++ {
+	for account := s.cfg.AccountMin; account < s.cfg.AccountMax; account++ {
+		if gctx.Err() != nil {
+			break
+		}
+
+		g.Go(func() error {
 			if err := gctx.Err(); err != nil {
 				return err
 			}
 
-			select {
-			case accounts <- account:
-			case <-gctx.Done():
-				return gctx.Err()
+			if err := s.generate(account); err != nil {
+				return fmt.Errorf("failed to build the VRF key of account %d: %w", account, err)
 			}
-		}
 
-		return nil
-	})
-
-	for _, hasher := range s.hashers {
-		g.Go(func() error {
-			for account := range accounts {
-				if err := gctx.Err(); err != nil {
-					return err
-				}
-
-				if err := s.hashAccount(gctx, hasher, account, progress); err != nil {
-					return err
-				}
+			if n := done.Add(1); n%vrfProgressStep == 0 || n == count {
+				s.log.Infof("VRF key %d/%d", n, count)
 			}
 
 			return nil
 		})
 	}
 
-	return g.Wait()
-}
-
-// hashAccount makes sure the tree state of an account is in the state file, hashing
-// the tree when it is not, and copies the root into the key record of the account.
-func (s *vrfStage) hashAccount(
-	ctx context.Context, hasher vrf.Hasher, account uint64, progress *vrfProgress,
-) error {
-	state, err := s.states.Read(account)
-	if err != nil {
+	if err := g.Wait(); err != nil {
 		return err
 	}
 
-	root := [pubkeySize]byte(state[:pubkeySize])
-	hashed := root == [pubkeySize]byte{}
-
-	if hashed {
-		tree, err := s.hashTree(ctx, hasher, account)
-		if err != nil {
-			return err
-		}
-
-		if err := s.states.Write(account, tree.Record()); err != nil {
-			return err
-		}
-
-		root = tree.Root
-	}
-
-	if err := s.keys.WriteAt(account, pubkeySize, root[:]); err != nil {
-		return err
-	}
-
-	done := progress.done.Add(1)
-
-	if hashed {
-		// Wall time over trees hashed is the time the stage needs per tree with all
-		// hashers together. The accounts left need it at most: trees that were hashed
-		// in an earlier run are only read.
-		perTree := time.Since(progress.begin) / time.Duration(progress.hashed.Add(1))
-		left := s.cfg.AccountMax - s.cfg.AccountMin - min(done, s.cfg.AccountMax-s.cfg.AccountMin)
-
-		s.log.Infof(
-			"VRF tree of account %d: root 0x%x, %s per tree, at most %s left for %d accounts",
-			account, root, perTree.Round(10*time.Millisecond),
-			(perTree * time.Duration(left)).Round(time.Second), left)
+	if done.Load() != count {
+		// No key failed, so it was ctx that stopped the loop.
+		return ctx.Err()
 	}
 
 	return nil
 }
 
-// hashTree hashes the tree of an account on a hasher.
-func (s *vrfStage) hashTree(ctx context.Context, hasher vrf.Hasher, account uint64) (vrf.State, error) {
-	accountSeed, err := erc8517.AccountSeed(s.cfg.Seed, s.cfg.ChainID, s.cfg.Role, account)
+// generate makes sure the state of an account is in the state file, building the key
+// when it is not, and copies the root into the key record of the account.
+func (s *vrfStage) generate(account uint64) error {
+	state, err := s.states.Read(account)
 	if err != nil {
-		return vrf.State{}, fmt.Errorf("failed to derive the seed of account %d: %w", account, err)
+		return err
 	}
 
-	vrfSeed, err := erc8517.VRFSeed(accountSeed)
-	if err != nil {
-		return vrf.State{}, fmt.Errorf("failed to derive the VRF seed of account %d: %w", account, err)
-	}
+	root := [leanvrf.RootSize]byte(state[:leanvrf.RootSize])
 
-	tree, err := hasher.TreeState(ctx, vrfSeed, s.cfg.VRFDepth)
-	if err != nil {
-		// A tree that was given up because the run stops did not fail.
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return vrf.State{}, ctxErr
+	if root == [leanvrf.RootSize]byte{} {
+		accountSeed, err := erc8517.AccountSeed(s.cfg.Seed, s.cfg.ChainID, s.cfg.Role, account)
+		if err != nil {
+			return err
 		}
 
-		return vrf.State{}, fmt.Errorf("failed to hash the VRF tree of account %d on %s: %w",
-			account, hasher.Name(), err)
+		vrfSeed, err := erc8517.VRFSeed(accountSeed)
+		if err != nil {
+			return err
+		}
+
+		var cache []byte
+
+		if root, cache, err = leanvrf.RootAndCache(vrfSeed, s.cfg.VRFSlots); err != nil {
+			return err
+		}
+
+		if root == [leanvrf.RootSize]byte{} {
+			// A zero root marks an account without a key in both files.
+			return fmt.Errorf("the VRF key of account %d has a zero root", account)
+		}
+
+		if err := s.states.Write(account, append(root[:], cache...)); err != nil {
+			return err
+		}
 	}
 
-	if tree.Root == [pubkeySize]byte{} {
-		// A zero root marks an account without a tree in both files.
-		return vrf.State{}, fmt.Errorf("the VRF tree of account %d has a zero root on %s",
-			account, hasher.Name())
-	}
-
-	return tree, nil
+	return s.keys.WriteAt(account, pubkeySize, root[:])
 }

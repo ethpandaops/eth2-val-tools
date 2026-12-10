@@ -44,7 +44,7 @@ func fileMode(t *testing.T, perm os.FileMode) os.FileMode {
 
 func TestWriteKeystore(t *testing.T) {
 	accountSeed := mustHex32(t, testAccountSeed)
-	pubkey := mustHex32(t, testPubkey)
+	pubkey := mustPubkey(t, testPubkey)
 	pubHex := "0x" + testPubkey
 
 	t.Run("writes the password and the keystore", func(t *testing.T) {
@@ -63,11 +63,11 @@ func TestWriteKeystore(t *testing.T) {
 		assert.Len(t, entropy, 32)
 		assert.NotEqual(t, make([]byte, 32), entropy)
 
-		decrypted, err := erc8519.Decrypt(keystoreJSON, password)
+		decrypted, err := erc8519.Decrypt(keystoreJSON, password, testLeaves)
 		require.NoError(t, err)
 		assert.Equal(t, accountSeed, decrypted)
 
-		_, err = erc8519.Decrypt(keystoreJSON, append([]byte("x"), password...))
+		_, err = erc8519.Decrypt(keystoreJSON, append([]byte("x"), password...), testLeaves)
 		require.ErrorIs(t, err, erc8519.ErrInvalidPassword)
 
 		var parsed erc8519.Keystore
@@ -159,7 +159,7 @@ func TestWriteKeystore(t *testing.T) {
 		password := readFile(t, secretPath)
 		keystoreJSON := readFile(t, filepath.Join(out, "keys", pubHex, "voting-keystore.json"))
 
-		decrypted, err := erc8519.Decrypt(keystoreJSON, password)
+		decrypted, err := erc8519.Decrypt(keystoreJSON, password, testLeaves)
 		require.NoError(t, err)
 		assert.Equal(t, accountSeed, decrypted)
 	})
@@ -231,7 +231,7 @@ func (r xmssStageRun) run(ctx context.Context, t *testing.T) (*logrustest.Hook, 
 	stage := &xmssStage{log: log, cfg: r.cfg, keys: keys}
 
 	if r.cfg.XMSSCache {
-		stage.caches, err = openRecordFile(r.cachePath(), xmss.CacheSize)
+		stage.caches, err = openRecordFile(r.cachePath(), testCacheSize)
 		require.NoError(t, err)
 	}
 
@@ -254,7 +254,7 @@ func TestXMSSStageUnsupported(t *testing.T) {
 	for _, cache := range []bool{false, true} {
 		stage := xmssStageRun{cfg: Config{
 			Seed: testSeed(), ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 0, AccountMax: 3,
-			OutDir: keystoreDir(t), Keystores: true, XMSSCache: cache, MaxParallel: 1,
+			OutDir: keystoreDir(t), Leaves: testLeaves, Keystores: true, XMSSCache: cache, MaxParallel: 1,
 		}}
 
 		hook, err := stage.run(context.Background(), t)
@@ -274,7 +274,7 @@ func TestXMSSStage(t *testing.T) {
 	seed := testSeed()
 	stage := xmssStageRun{cfg: Config{
 		Seed: seed, ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 0, AccountMax: 2,
-		OutDir: keystoreDir(t), Keystores: true, XMSSCache: true, MaxParallel: 2,
+		OutDir: keystoreDir(t), Leaves: testLeaves, Keystores: true, XMSSCache: true, MaxParallel: 2,
 	}}
 
 	// The stage writes the first half of a key record and leaves the second half,
@@ -293,14 +293,14 @@ func TestXMSSStage(t *testing.T) {
 	caches := readFile(t, stage.cachePath())
 
 	require.Len(t, keys, 2*KeyRecordSize)
-	require.Len(t, caches, 2*xmss.CacheSize)
+	require.Len(t, caches, 2*testCacheSize)
 
 	t.Run("public keys", func(t *testing.T) {
-		assert.Equal(t, testPubkey, hex.EncodeToString(keys[:32]))
-		assert.NotEqual(t, keys[:32], keys[64:96])
-		assert.NotEqual(t, roots[:32], keys[64:96])
-		assert.Equal(t, roots[32:64], keys[32:64])
-		assert.Equal(t, roots[32:64], keys[96:128])
+		assert.Equal(t, testPubkey, hex.EncodeToString(keys[:36]))
+		assert.NotEqual(t, keys[:36], keys[72:108])
+		assert.NotEqual(t, roots[:36], keys[72:108])
+		assert.Equal(t, roots[36:72], keys[36:72])
+		assert.Equal(t, roots[36:72], keys[108:144])
 	})
 
 	t.Run("tree caches", func(t *testing.T) {
@@ -308,8 +308,8 @@ func TestXMSSStage(t *testing.T) {
 			seeds, err := erc8517.Derive(seed, 1, erc8517.RoleValidator, account)
 			require.NoError(t, err)
 
-			pubkey := [32]byte(keys[account*KeyRecordSize:])
-			cache := caches[account*xmss.CacheSize : (account+1)*xmss.CacheSize]
+			pubkey := [xmss.PublicKeySize]byte(keys[account*KeyRecordSize:])
+			cache := caches[account*testCacheSize : (account+1)*testCacheSize]
 
 			require.NoError(t, xmss.VerifyCache(seeds.XMSS, pubkey, cache), "account %d", account)
 		}
@@ -324,7 +324,7 @@ func TestXMSSStage(t *testing.T) {
 
 	t.Run("keystores", func(t *testing.T) {
 		for account := range uint64(2) {
-			pubkey := hex.EncodeToString(keys[account*KeyRecordSize : account*KeyRecordSize+32])
+			pubkey := hex.EncodeToString(keys[account*KeyRecordSize : account*KeyRecordSize+36])
 
 			var parsed erc8519.Keystore
 
@@ -363,7 +363,7 @@ func TestXMSSStage(t *testing.T) {
 		// a hole for account 0.
 		plain := xmssStageRun{cfg: Config{
 			Seed: seed, ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 1, AccountMax: 2,
-			OutDir: keystoreDir(t), MaxParallel: 4,
+			OutDir: keystoreDir(t), Leaves: testLeaves, MaxParallel: 4,
 		}}
 
 		hook, err := plain.run(ctx, t)
@@ -371,9 +371,9 @@ func TestXMSSStage(t *testing.T) {
 
 		plainKeys := readFile(t, plain.keyPath())
 
-		require.Len(t, plainKeys, KeyRecordSize+32)
+		require.Len(t, plainKeys, KeyRecordSize+36)
 		assert.Equal(t, make([]byte, KeyRecordSize), plainKeys[:KeyRecordSize])
-		assert.Equal(t, keys[64:96], plainKeys[64:])
+		assert.Equal(t, keys[72:108], plainKeys[KeyRecordSize:])
 
 		assert.NoFileExists(t, plain.cachePath())
 		assert.NoDirExists(t, filepath.Join(plain.cfg.OutDir, "keys"))
@@ -390,7 +390,7 @@ func TestXMSSStage(t *testing.T) {
 		// its public key is written by then, and no other key is started.
 		failing := xmssStageRun{cfg: Config{
 			Seed: seed, ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 0, AccountMax: 3,
-			OutDir: t.TempDir(), Keystores: true, MaxParallel: 1,
+			OutDir: t.TempDir(), Leaves: testLeaves, Keystores: true, MaxParallel: 1,
 		}}
 
 		hook, err := failing.run(ctx, t)
@@ -398,7 +398,7 @@ func TestXMSSStage(t *testing.T) {
 		require.ErrorContains(t, err, "failed to build the leanXMSS key of account 0: ")
 		require.ErrorContains(t, err, filepath.Join("secrets", "0x"+testPubkey))
 
-		assert.Equal(t, keys[:32], readFile(t, failing.keyPath()))
+		assert.Equal(t, keys[:36], readFile(t, failing.keyPath()))
 		assert.Empty(t, hook.AllEntries())
 	})
 }
