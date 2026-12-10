@@ -12,7 +12,7 @@ import (
 )
 
 // DefaultSubtreeHeight is the subtree height of a worker opened without one: a
-// 128 MiB tree buffer at depth 31.
+// 318 MiB tree buffer for the key over all slots.
 const DefaultSubtreeHeight = 10
 
 // errUnsupported is why this build has no Metal backend.

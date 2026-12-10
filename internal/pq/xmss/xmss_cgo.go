@@ -6,24 +6,46 @@ import (
 	"fmt"
 
 	leanpq "leanvm.org/go"
+
+	"github.com/ethpandaops/eth2-val-tools/internal/pq"
 )
 
 // Supported reports whether this build can derive leanXMSS keys.
 const Supported = true
 
-// The bottom trees kept in a tree cache are those of these two leaves.
-const (
-	cacheLeafA = uint32(1 << 15)
-	cacheLeafB = uint32(1<<15 + 1<<29 + 1<<30)
-)
+// secretKey builds the key of a seed over a range of leaves. The caller closes it. The
+// build runs on one thread and cannot be stopped: it takes about 25 microseconds per
+// leaf, which is more than a day for the full range.
+func secretKey(seed [32]byte, leaves pq.Range) (*leanpq.XmssSecretKey, error) {
+	if err := leaves.Validate(); err != nil {
+		return nil, err
+	}
 
-// PublicKey returns the leanXMSS public key of an xmss seed.
-func PublicKey(seed [32]byte) ([32]byte, error) {
-	var pubkey [32]byte
+	var (
+		key *leanpq.XmssSecretKey
+		err error
+	)
 
-	key, err := leanpq.XmssSecretKeyFromSeed(seed)
+	if leaves.Full() {
+		key, err = leanpq.XmssSecretKeyFromSeed(seed)
+	} else {
+		key, err = leanpq.XmssSecretKeyFromSeedPruned(seed, leaves.First, leaves.Last)
+	}
+
 	if err != nil {
-		return pubkey, fmt.Errorf("create leanXMSS key: %w", err)
+		return nil, fmt.Errorf("create leanXMSS key over leaves %s: %w", leaves, err)
+	}
+
+	return key, nil
+}
+
+// PublicKey returns the leanXMSS public key of an xmss seed over a range of leaves.
+func PublicKey(seed [32]byte, leaves pq.Range) ([PublicKeySize]byte, error) {
+	var pubkey [PublicKeySize]byte
+
+	key, err := secretKey(seed, leaves)
+	if err != nil {
+		return pubkey, err
 	}
 	defer key.Close()
 
@@ -34,12 +56,15 @@ func PublicKey(seed [32]byte) ([32]byte, error) {
 	return pubkey, nil
 }
 
-// PublicKeyAndCache also returns the tree cache (top tree and the bottom trees of
-// leaves 2^15 and 2^15+2^29+2^30), CacheSize bytes.
-func PublicKeyAndCache(seed [32]byte) (pubkey [32]byte, cache []byte, err error) {
-	key, err := leanpq.XmssSecretKeyFromSeed(seed)
+// PublicKeyAndCache also returns the tree cache of the key as leanVM encodes it,
+// CacheSize(leaves) bytes: a validator client loads the key from it instead of building
+// the tree.
+func PublicKeyAndCache(
+	seed [32]byte, leaves pq.Range,
+) (pubkey [PublicKeySize]byte, cache []byte, err error) {
+	key, err := secretKey(seed, leaves)
 	if err != nil {
-		return pubkey, nil, fmt.Errorf("create leanXMSS key: %w", err)
+		return pubkey, nil, err
 	}
 	defer key.Close()
 
@@ -47,29 +72,20 @@ func PublicKeyAndCache(seed [32]byte) (pubkey [32]byte, cache []byte, err error)
 		return pubkey, nil, fmt.Errorf("leanXMSS public key: %w", err)
 	}
 
-	for _, leaf := range [...]uint32{cacheLeafA, cacheLeafB} {
-		if err := key.Prepare(leaf); err != nil {
-			return pubkey, nil, fmt.Errorf("prepare leanXMSS leaf %d: %w", leaf, err)
-		}
-	}
-
 	if cache, err = key.CacheBytes(); err != nil {
 		return pubkey, nil, fmt.Errorf("leanXMSS tree cache: %w", err)
 	}
 
-	if len(cache) != CacheSize {
-		return pubkey, nil, fmt.Errorf("tree cache of %d bytes, want %d", len(cache), CacheSize)
+	if want := CacheSize(leaves); len(cache) != want {
+		return pubkey, nil, fmt.Errorf("tree cache of %d bytes, want %d", len(cache), want)
 	}
 
 	return pubkey, cache, nil
 }
 
-// VerifyCache reports whether cache loads for seed and pubkey.
-func VerifyCache(seed, pubkey [32]byte, cache []byte) error {
-	if len(cache) != CacheSize {
-		return fmt.Errorf("tree cache of %d bytes, want %d", len(cache), CacheSize)
-	}
-
+// VerifyCache reports whether cache loads for seed and pubkey. The range of the key is
+// part of the cache.
+func VerifyCache(seed [32]byte, pubkey [PublicKeySize]byte, cache []byte) error {
 	key, err := leanpq.XmssSecretKeyFromCacheBytes(seed, pubkey, cache)
 	if err != nil {
 		return fmt.Errorf("load leanXMSS tree cache: %w", err)

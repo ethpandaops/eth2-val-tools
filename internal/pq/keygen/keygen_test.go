@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,8 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tyler-smith/go-bip39"
 
-	"github.com/ethpandaops/eth2-val-tools/internal/gpu"
-	"github.com/ethpandaops/eth2-val-tools/internal/gpu/gputest"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/erc8517"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/erc8519"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/vrf"
@@ -29,22 +30,29 @@ const (
 		"abandon abandon abandon abandon abandon about"
 	testPassphrase = "TREZOR"
 
-	// The seeds and the public key of account 0 of testMnemonic on chain 1, role
-	// validator (m/5326/3600/1/0/0).
+	// The seeds of account 0 of testMnemonic on chain 1, role validator
+	// (m/5326/3600/1/0/0), and its leanXMSS public key over testLeaves.
 	testAccountSeed = "78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1"
 	testXMSSSeed    = "aa81fb7ad2abaadad451a643181480e0c96b3edbfd71a09aea5fe5032072227e"
 	testVRFSeed     = "e5048c4e07939596458c5b78ce63143c8ba44d228254ab5d8e8325349d740b42"
-	testPubkey      = "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04"
+	testPubkey      = "eda7887e252e0ac24496efa34f3c18c114bbfc26aaa7f6f59ae068728855cde9f690a569"
 	testPath        = "m/5326/3600/1/0/0"
-
-	// testVRFRoot is the root of the VRF tree of testVRFSeed at testDepth.
-	testVRFRoot = "7856f6b3338d626a3200dcf5f38e47a71c7363a8623123c64c551658cfec4e9a"
 
 	testFingerprint = "7f975911eaca7091"
 
-	testDepth         = 8
-	testStateSize     = 36 + 32*testDepth
-	testSubtreeHeight = 4
+	// The sizes of the records of keys over testLeaves and testSlots: a tree cache of
+	// one node, and a VRF root with a cache of 16 nodes.
+	testCacheSize = 8 + 18
+	testStateSize = 36 + 8 + 16*36
+
+	// testParams is the parameters file of keys over testLeaves and testSlots.
+	testParams = `{"xmss_leaves":"0:15","vrf_slots":"0:255"}` + "\n"
+)
+
+// The ranges the keys of the tests are built over: small ones, built in no time.
+var (
+	testLeaves = pq.Range{First: 0, Last: 15}
+	testSlots  = pq.Range{First: 0, Last: 255}
 )
 
 func testSeed() []byte {
@@ -78,16 +86,47 @@ func requireXMSS(t *testing.T) {
 	}
 }
 
-// referenceHasher hashes on the pure-Go implementation of the GPU kernel contract. It
-// is a device hasher: it does not use the CPU as far as the generator is concerned.
-func referenceHasher(index int) vrf.Hasher {
-	info := gpu.Info{Backend: gpu.BackendCUDA, Index: index, Name: "reference"}
+// deviceHasher is a hasher as the generator sees a GPU: it hashes the keys the CPU
+// hashes, but does not use the CPU as far as the generator is concerned. Once closed
+// it fails every key.
+type deviceHasher struct {
+	index  int
+	closed atomic.Bool
+}
 
-	return vrf.NewDeviceHasher(gputest.NewReferenceWorker(info, testSubtreeHeight))
+var _ vrf.Hasher = (*deviceHasher)(nil)
+
+// errHasherClosed is the error of a closed deviceHasher.
+var errHasherClosed = errors.New("the device is closed")
+
+func referenceHasher(index int) vrf.Hasher {
+	return &deviceHasher{index: index}
+}
+
+func (h *deviceHasher) Name() string {
+	return fmt.Sprintf("cuda:%d (reference)", h.index)
+}
+
+func (*deviceHasher) UsesCPU() bool {
+	return false
+}
+
+func (h *deviceHasher) Key(ctx context.Context, seed [32]byte, slots pq.Range) (vrf.Key, error) {
+	if h.closed.Load() {
+		return vrf.Key{}, errHasherClosed
+	}
+
+	return vrf.ComputeKey(ctx, seed, slots)
+}
+
+func (h *deviceHasher) Close() error {
+	h.closed.Store(true)
+
+	return nil
 }
 
 // cancellingHasher hashes with the hasher it wraps and cancels a context when a given
-// number of trees is hashed, counted over all hashers that share calls.
+// number of keys is hashed, counted over all hashers that share calls.
 type cancellingHasher struct {
 	vrf.Hasher
 
@@ -96,16 +135,16 @@ type cancellingHasher struct {
 	cancel context.CancelFunc
 }
 
-func (h *cancellingHasher) TreeState(
-	ctx context.Context, seed [32]byte, depth int,
-) (vrf.State, error) {
-	state, err := h.Hasher.TreeState(ctx, seed, depth)
+func (h *cancellingHasher) Key(
+	ctx context.Context, seed [32]byte, slots pq.Range,
+) (vrf.Key, error) {
+	key, err := h.Hasher.Key(ctx, seed, slots)
 
 	if err == nil && h.calls.Add(1) == h.after {
 		h.cancel()
 	}
 
-	return state, err
+	return key, err
 }
 
 // messages returns the log lines that start with prefix, in the order they were logged.
@@ -168,8 +207,8 @@ func TestFileBase(t *testing.T) {
 func validConfig(outDir string) Config {
 	return Config{
 		Seed: testSeed(), ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 0, AccountMax: 2,
-		OutDir: outDir, VRF: true, VRFDepth: testDepth, Keystores: true, XMSSCache: true,
-		MaxParallel: 2,
+		OutDir: outDir, Leaves: testLeaves, VRF: true, VRFSlots: testSlots, Keystores: true,
+		XMSSCache: true, MaxParallel: 2,
 	}
 }
 
@@ -234,19 +273,14 @@ var invalidConfigs = []struct {
 		want:   "seed must be 16 to 64 bytes, got 0",
 	},
 	{
-		name:   "negative VRF depth",
-		change: func(cfg *Config) { cfg.VRFDepth = -1 },
-		want:   "invalid VRF tree depth -1: must be between 1 and 31",
+		name:   "reversed leaves",
+		change: func(cfg *Config) { cfg.Leaves = pq.Range{First: 16, Last: 15} },
+		want:   "invalid leanXMSS leaves: bad range 16:15: the last index is before the first",
 	},
 	{
-		name:   "VRF depth beyond the tree",
-		change: func(cfg *Config) { cfg.VRFDepth = 32 },
-		want:   "invalid VRF tree depth 32: must be between 1 and 31",
-	},
-	{
-		name:   "VRF depth out of range for builders too",
-		change: func(cfg *Config) { cfg.Role, cfg.VRFDepth = erc8517.RoleBuilder, 32 },
-		want:   "invalid VRF tree depth 32: must be between 1 and 31",
+		name:   "reversed slots",
+		change: func(cfg *Config) { cfg.VRFSlots = pq.Range{First: 2, Last: 1} },
+		want:   "invalid VRF slots: bad range 2:1: the last index is before the first",
 	},
 	{
 		name:   "no output directory",
@@ -256,7 +290,8 @@ var invalidConfigs = []struct {
 	{
 		name: "the empty range is reported first",
 		change: func(cfg *Config) {
-			cfg.AccountMax, cfg.MaxParallel, cfg.ChainID, cfg.VRFDepth = 0, 0, 0, 99
+			cfg.AccountMax, cfg.MaxParallel, cfg.ChainID = 0, 0, 0
+			cfg.Leaves = pq.Range{First: 1}
 		},
 		want: "empty account range [0, 0)",
 	},
@@ -273,29 +308,27 @@ func TestConfigValidate(t *testing.T) {
 	}
 
 	valid := []struct {
-		name      string
-		change    func(cfg *Config)
-		wantDepth int
+		name   string
+		change func(cfg *Config)
 	}{
-		{name: "test config", change: func(*Config) {}, wantDepth: testDepth},
-		{name: "default VRF depth", change: func(cfg *Config) { cfg.VRFDepth = 0 }, wantDepth: 31},
-		{name: "smallest VRF depth", change: func(cfg *Config) { cfg.VRFDepth = 1 }, wantDepth: 1},
-		{name: "full VRF depth", change: func(cfg *Config) { cfg.VRFDepth = 31 }, wantDepth: 31},
-		{
-			name:      "last account and chain there are",
-			change:    func(cfg *Config) { cfg.AccountMin, cfg.AccountMax, cfg.ChainID = 1<<31-1, 1<<31, 1<<31-1 },
-			wantDepth: testDepth,
-		},
-		{
-			name:      "builders",
-			change:    func(cfg *Config) { cfg.Role = erc8517.RoleBuilder },
-			wantDepth: testDepth,
-		},
-		{
-			name:      "one key at a time",
-			change:    func(cfg *Config) { cfg.MaxParallel = 1 },
-			wantDepth: testDepth,
-		},
+		{name: "test config", change: func(*Config) {}},
+		{name: "one leaf and one slot", change: func(cfg *Config) {
+			cfg.Leaves, cfg.VRFSlots = pq.Range{First: 5, Last: 5}, pq.Range{First: 9, Last: 9}
+		}},
+		{name: "full ranges", change: func(cfg *Config) {
+			cfg.Leaves, cfg.VRFSlots = pq.FullRange, pq.FullRange
+		}},
+		{name: "last account and chain there are", change: func(cfg *Config) {
+			cfg.AccountMin, cfg.AccountMax, cfg.ChainID = 1<<31-1, 1<<31, 1<<31-1
+		}},
+		{name: "builders", change: func(cfg *Config) { cfg.Role = erc8517.RoleBuilder }},
+		{name: "the slots of builders are not looked at", change: func(cfg *Config) {
+			cfg.Role, cfg.VRFSlots = erc8517.RoleBuilder, pq.Range{First: 2, Last: 1}
+		}},
+		{name: "no slots without VRF keys", change: func(cfg *Config) {
+			cfg.VRF, cfg.VRFSlots = false, pq.Range{First: 2, Last: 1}
+		}},
+		{name: "one key at a time", change: func(cfg *Config) { cfg.MaxParallel = 1 }},
 	}
 
 	for _, tt := range valid {
@@ -303,11 +336,24 @@ func TestConfigValidate(t *testing.T) {
 			cfg := validConfig("out")
 			tt.change(&cfg)
 
-			cfg = cfg.withDefaults()
-			require.NoError(t, cfg.validate())
-			assert.Equal(t, tt.wantDepth, cfg.VRFDepth)
+			require.NoError(t, cfg.withDefaults().validate())
 		})
 	}
+}
+
+func TestConfigParams(t *testing.T) {
+	cfg := validConfig("out")
+	assert.Equal(t, Params{XMSSLeaves: "0:15", VRFSlots: "0:255"}, cfg.params())
+
+	cfg.Leaves, cfg.VRFSlots = pq.FullRange, pq.FullRange
+	assert.Equal(t, Params{XMSSLeaves: "full", VRFSlots: "full"}, cfg.params())
+
+	// Accounts without a VRF key have no slots.
+	cfg.VRF = false
+	assert.Equal(t, Params{XMSSLeaves: "full"}, cfg.params())
+
+	cfg.VRF, cfg.Role = true, erc8517.RoleBuilder
+	assert.Equal(t, Params{XMSSLeaves: "full"}, cfg.params())
 }
 
 func TestConfigWithDefaultsCopiesTheSeed(t *testing.T) {
@@ -326,10 +372,10 @@ func TestConfigWithVRF(t *testing.T) {
 		role erc8517.Role
 		want bool
 	}{
-		{name: "validators with trees", vrf: true, role: erc8517.RoleValidator, want: true},
-		{name: "validators without trees", vrf: false, role: erc8517.RoleValidator, want: false},
-		{name: "builders have no tree", vrf: true, role: erc8517.RoleBuilder, want: false},
-		{name: "builders without trees", vrf: false, role: erc8517.RoleBuilder, want: false},
+		{name: "validators with keys", vrf: true, role: erc8517.RoleValidator, want: true},
+		{name: "validators without keys", vrf: false, role: erc8517.RoleValidator, want: false},
+		{name: "builders have no key", vrf: true, role: erc8517.RoleBuilder, want: false},
+		{name: "builders without keys", vrf: false, role: erc8517.RoleBuilder, want: false},
 	}
 
 	for _, tt := range tests {
@@ -411,38 +457,40 @@ func TestGenerateKeys(t *testing.T) {
 	keystoreJSON := readFile(t, keystorePath)
 	password := readFile(t, secretPath)
 
+	t.Run("parameters", func(t *testing.T) {
+		assert.Equal(t, testParams, string(readFile(t, base+".json")))
+	})
+
 	t.Run("key file", func(t *testing.T) {
 		require.Len(t, keys, 2*KeyRecordSize)
-		assert.Equal(t, testPubkey, hex.EncodeToString(keys[:32]))
-		assert.NotEqual(t, make([]byte, 32), keys[64:96])
-		assert.NotEqual(t, keys[:32], keys[64:96])
+		assert.Equal(t, testPubkey, hex.EncodeToString(keys[:36]))
+		assert.NotEqual(t, make([]byte, 36), keys[72:108])
+		assert.NotEqual(t, keys[:36], keys[72:108])
 	})
 
 	t.Run("VRF states", func(t *testing.T) {
 		require.Len(t, states, 2*testStateSize)
 
-		root, err := vrf.Node(ctx, mustHex32(t, testVRFSeed), testDepth, 0)
+		want, err := vrf.ComputeKey(ctx, mustHex32(t, testVRFSeed), testSlots)
 		require.NoError(t, err)
 
-		assert.Equal(t, root[:], keys[32:64])
-		assert.Equal(t, root[:], states[:32])
+		assert.Equal(t, want.Root[:], keys[36:72])
+		assert.Equal(t, want.Root[:], states[:36])
+		assert.Equal(t, want.Cache, states[36:testStateSize])
 
-		want, err := vrf.ComputeState(ctx, mustHex32(t, testVRFSeed), testDepth)
-		require.NoError(t, err)
-		assert.Equal(t, want.Record(), states[:testStateSize])
-
-		assert.Equal(t, keys[96:128], states[testStateSize:testStateSize+32])
-		assert.NotEqual(t, make([]byte, 32), keys[96:128])
+		assert.Equal(t, keys[108:144], states[testStateSize:testStateSize+36])
+		assert.NotEqual(t, make([]byte, 36), keys[108:144])
 	})
 
 	t.Run("tree caches", func(t *testing.T) {
-		require.Len(t, caches, 2*xmss.CacheSize)
+		require.Equal(t, testCacheSize, xmss.CacheSize(testLeaves))
+		require.Len(t, caches, 2*testCacheSize)
 		require.NoError(t, xmss.VerifyCache(
-			mustHex32(t, testXMSSSeed), [32]byte(keys[:32]), caches[:xmss.CacheSize]))
+			mustHex32(t, testXMSSSeed), [36]byte(keys[:36]), caches[:testCacheSize]))
 	})
 
 	t.Run("keystore", func(t *testing.T) {
-		accountSeed, err := erc8519.Decrypt(keystoreJSON, password)
+		accountSeed, err := erc8519.Decrypt(keystoreJSON, password, testLeaves)
 		require.NoError(t, err)
 		assert.Equal(t, testAccountSeed, hex.EncodeToString(accountSeed[:]))
 
@@ -459,7 +507,7 @@ func TestGenerateKeys(t *testing.T) {
 			assert.Len(t, entries, 2, dir)
 		}
 
-		assert.FileExists(t, filepath.Join(out, "keys", "0x"+hex.EncodeToString(keys[64:96]),
+		assert.FileExists(t, filepath.Join(out, "keys", "0x"+hex.EncodeToString(keys[72:108]),
 			"voting-keystore.json"))
 	})
 
@@ -485,21 +533,25 @@ func TestGenerateKeys(t *testing.T) {
 		}
 
 		// A hasher that uses the CPU waits for the leanXMSS keys: the last key is
-		// logged before the first tree.
+		// logged before the first VRF key.
 		require.Len(t, entries, 3)
 		assert.Equal(t, "leanXMSS public key 2/2", entries[0].Message)
-		assert.Regexp(t, `^VRF tree of account 0: root 0x`+hex.EncodeToString(keys[32:64])+
-			`, [0-9.]+m?s per tree, at most [0-9hm]+s left for 1 accounts$`, entries[1].Message)
-		assert.Regexp(t, `^VRF tree of account 1: root 0x`+hex.EncodeToString(keys[96:128])+
-			`, [0-9.]+m?s per tree, at most 0s left for 0 accounts$`, entries[2].Message)
+		assert.Regexp(t, `^VRF key of account 0: root 0x`+hex.EncodeToString(keys[36:72])+
+			`, [0-9.]+m?s per key, at most [0-9hm]+s left for 1 accounts$`, entries[1].Message)
+		assert.Regexp(t, `^VRF key of account 1: root 0x`+hex.EncodeToString(keys[108:144])+
+			`, [0-9.]+m?s per key, at most 0s left for 0 accounts$`, entries[2].Message)
 	})
 
 	t.Run("second run", func(t *testing.T) {
-		// A state that differs from what the tree hashes to shows that the state of
-		// a finished account is kept, not hashed again.
+		// A state and a public key that differ from what the keys hash to show that
+		// what is stored of a finished account is kept, not built again.
 		marked := append([]byte(nil), states...)
 		marked[testStateSize] ^= 0xff
 		require.NoError(t, os.WriteFile(base+".vrf", marked, 0o644))
+
+		markedCaches := append([]byte(nil), caches...)
+		markedCaches[testCacheSize+8] ^= 0xff
+		require.NoError(t, os.WriteFile(base+".xmss", markedCaches, 0o644))
 
 		hook.Reset()
 
@@ -517,30 +569,58 @@ func TestGenerateKeys(t *testing.T) {
 		statesAfter := readFile(t, base+".vrf")
 
 		require.Len(t, keysAfter, 3*KeyRecordSize)
-		assert.Equal(t, marked[testStateSize], keysAfter[64+32])
-		assert.Equal(t, marked[testStateSize:testStateSize+32], keysAfter[96:128])
-		assert.Equal(t, keys[:96], keysAfter[:96])
+		assert.Equal(t, marked[testStateSize], keysAfter[72+36])
+		assert.Equal(t, marked[testStateSize:testStateSize+36], keysAfter[108:144])
+		assert.Equal(t, keys[:108], keysAfter[:108])
 
 		require.Len(t, statesAfter, 3*testStateSize)
 		assert.Equal(t, marked, statesAfter[:2*testStateSize])
-		assert.Equal(t, keysAfter[160:192], statesAfter[2*testStateSize:2*testStateSize+32])
-		assert.NotEqual(t, make([]byte, 64), keysAfter[128:192])
+		assert.Equal(t, keysAfter[180:216], statesAfter[2*testStateSize:2*testStateSize+36])
+		assert.NotEqual(t, make([]byte, 72), keysAfter[144:216])
 
 		// The keystores and the passwords of the first run are kept.
 		assert.Equal(t, keystoreJSON, readFile(t, keystorePath))
 		assert.Equal(t, password, readFile(t, secretPath))
-		assert.FileExists(t, filepath.Join(out, "keys", "0x"+hex.EncodeToString(keysAfter[128:160]),
+		assert.FileExists(t, filepath.Join(out, "keys", "0x"+hex.EncodeToString(keysAfter[144:180]),
 			"voting-keystore.json"))
 
 		cachesAfter := readFile(t, base+".xmss")
-		require.Len(t, cachesAfter, 3*xmss.CacheSize)
-		assert.Equal(t, caches, cachesAfter[:2*xmss.CacheSize])
+		require.Len(t, cachesAfter, 3*testCacheSize)
+		assert.Equal(t, markedCaches, cachesAfter[:2*testCacheSize])
 
-		// Only the tree of the new account was hashed.
+		assert.Equal(t, testParams, string(readFile(t, base+".json")))
+
+		// Only the VRF key of the new account was hashed.
 		assert.Equal(t, []string{"leanXMSS public key 3/3"}, messages(hook, "leanXMSS"))
-		assert.Len(t, messages(hook, "VRF tree of account"), 1)
-		assert.Len(t, messages(hook, "VRF tree of account 2: root 0x"+
-			hex.EncodeToString(keysAfter[160:192])), 1)
+		assert.Len(t, messages(hook, "VRF key of account"), 1)
+		assert.Len(t, messages(hook, "VRF key of account 2: root 0x"+
+			hex.EncodeToString(keysAfter[180:216])), 1)
+	})
+
+	t.Run("other ranges", func(t *testing.T) {
+		before := readFile(t, base+".bin")
+
+		for _, change := range []func(cfg *Config){
+			func(cfg *Config) { cfg.Leaves = pq.Range{First: 0, Last: 16} },
+			func(cfg *Config) { cfg.VRFSlots = pq.Range{First: 1, Last: 255} },
+			func(cfg *Config) { cfg.VRF = false },
+		} {
+			other := cfg
+			change(&other)
+
+			gen, err := New(log, other, nil)
+			require.NoError(t, err)
+
+			res, err := gen.Run(ctx)
+			require.ErrorContains(t, err,
+				"keys over other ranges are other keys, use another output directory")
+			require.ErrorContains(t, err, `has leanXMSS leaves "0:15" and VRF slots "0:255"`)
+			assert.Nil(t, res)
+		}
+
+		// Nothing was written.
+		assert.Equal(t, before, readFile(t, base+".bin"))
+		assert.Equal(t, testParams, string(readFile(t, base+".json")))
 	})
 
 	t.Run("builders", func(t *testing.T) {
@@ -548,10 +628,11 @@ func TestGenerateKeys(t *testing.T) {
 
 		builders := Config{
 			Seed: seed, ChainID: 1, Role: erc8517.RoleBuilder, AccountMin: 0, AccountMax: 1,
-			OutDir: out, VRF: true, VRFDepth: testDepth, Keystores: false, MaxParallel: 1,
+			OutDir: out, Leaves: testLeaves, VRF: true, VRFSlots: testSlots, Keystores: false,
+			MaxParallel: 1,
 		}
 
-		// Builders have no VRF tree: a hasher that cannot hash is not asked to.
+		// Builders have no VRF key: a hasher that cannot hash is not asked to.
 		closed := referenceHasher(0)
 		require.NoError(t, closed.Close())
 
@@ -569,17 +650,20 @@ func TestGenerateKeys(t *testing.T) {
 
 		builderKeys := readFile(t, builderBase+".bin")
 		require.Len(t, builderKeys, KeyRecordSize)
-		assert.Equal(t, make([]byte, 32), builderKeys[32:])
-		assert.NotEqual(t, make([]byte, 32), builderKeys[:32])
-		assert.NotEqual(t, keys[:32], builderKeys[:32])
+		assert.Equal(t, make([]byte, 36), builderKeys[36:])
+		assert.NotEqual(t, make([]byte, 36), builderKeys[:36])
+		assert.NotEqual(t, keys[:36], builderKeys[:36])
 
-		assert.NoDirExists(t, filepath.Join(out, "keys", "0x"+hex.EncodeToString(builderKeys[:32])))
+		// The parameters of builders have no slots.
+		assert.Equal(t, `{"xmss_leaves":"0:15"}`+"\n", string(readFile(t, builderBase+".json")))
+
+		assert.NoDirExists(t, filepath.Join(out, "keys", "0x"+hex.EncodeToString(builderKeys[:36])))
 		assert.Equal(t, []string{"leanXMSS public key 1/1"}, messages(hook, ""))
 	})
 }
 
 // TestGenerateKeysWithGPU generates keys with device hashers, which hash the VRF
-// trees while the leanXMSS keys are built, and compares them with the keys of a run
+// keys while the leanXMSS keys are built, and compares them with the keys of a run
 // on the CPU.
 func TestGenerateKeysWithGPU(t *testing.T) {
 	requireXMSS(t)
@@ -590,7 +674,7 @@ func TestGenerateKeysWithGPU(t *testing.T) {
 	config := func(out string) Config {
 		return Config{
 			Seed: seed, ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 1, AccountMax: 4,
-			OutDir: out, VRF: true, VRFDepth: testDepth, MaxParallel: 2,
+			OutDir: out, Leaves: testLeaves, VRF: true, VRFSlots: testSlots, MaxParallel: 2,
 		}
 	}
 
@@ -635,9 +719,9 @@ func TestGenerateKeysWithGPU(t *testing.T) {
 		for account := 1; account < 4; account++ {
 			record := cpuKeys[account*KeyRecordSize : (account+1)*KeyRecordSize]
 
-			assert.NotEqual(t, make([]byte, 32), record[:32], "public key of account %d", account)
-			assert.NotEqual(t, make([]byte, 32), record[32:], "vrf root of account %d", account)
-			assert.Equal(t, record[32:], cpuStates[account*testStateSize:account*testStateSize+32])
+			assert.NotEqual(t, make([]byte, 36), record[:36], "public key of account %d", account)
+			assert.NotEqual(t, make([]byte, 36), record[36:], "vrf root of account %d", account)
+			assert.Equal(t, record[36:], cpuStates[account*testStateSize:account*testStateSize+36])
 		}
 
 		// No keystores and no tree caches were asked for.
@@ -656,14 +740,14 @@ func TestGenerateKeysWithGPU(t *testing.T) {
 		require.Len(t, gpuKeys, 4*KeyRecordSize)
 		assert.Equal(t, cpuKeys, gpuKeys)
 		assert.Equal(t, cpuStates, gpuStates)
-		assert.NotEqual(t, make([]byte, 32), gpuKeys[64:96])
-		assert.NotEqual(t, make([]byte, 32), gpuKeys[96:128])
+		assert.NotEqual(t, make([]byte, 36), gpuKeys[72:108])
+		assert.NotEqual(t, make([]byte, 36), gpuKeys[108:144])
 
-		// The generator closes none of the hashers: a closed one hashes no tree.
+		// The generator closes none of the hashers: a closed one hashes no key.
 		for _, hasher := range hashers {
-			state, err := hasher.TreeState(context.Background(), mustHex32(t, testVRFSeed), testDepth)
+			key, err := hasher.Key(context.Background(), mustHex32(t, testVRFSeed), testSlots)
 			require.NoError(t, err)
-			assert.NotEqual(t, [32]byte{}, state.Root)
+			assert.NotEqual(t, vrf.Value{}, key.Root)
 			require.NoError(t, hasher.Close())
 		}
 	})
@@ -684,13 +768,13 @@ func TestGenerateKeysWithGPU(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 		require.Equal(t, context.Canceled, err)
 
-		// What was written is kept: the tree that was hashed when the run stopped.
+		// What was written is kept: the key that was hashed when the run stopped.
 		keys, states := files(t, out)
 
 		require.Len(t, states, 2*testStateSize)
 		assert.Equal(t, cpuStates[:2*testStateSize], states)
 		require.GreaterOrEqual(t, len(keys), 2*KeyRecordSize)
-		assert.Equal(t, cpuKeys[96:128], keys[96:128])
+		assert.Equal(t, cpuKeys[108:144], keys[108:144])
 
 		// The device hashed while the keys were built, so the run stopped long before
 		// the last of the three keys, built one at a time, was started.
@@ -707,7 +791,7 @@ func TestGenerateKeysWithGPU(t *testing.T) {
 		assert.Equal(t, cpuKeys, keys)
 		assert.Equal(t, cpuStates, states)
 
-		// One tree in the cancelled run, two in the one that completed it.
+		// One key in the cancelled run, two in the one that completed it.
 		assert.EqualValues(t, 3, hasher.calls.Load())
 	})
 
@@ -718,8 +802,8 @@ func TestGenerateKeysWithGPU(t *testing.T) {
 		require.NoError(t, closed.Close())
 
 		err := run(t, context.Background(), config(out), []vrf.Hasher{closed})
-		require.EqualError(t, err, "failed to hash the VRF tree of account 1 on cuda:3 (reference): "+
-			"the reference worker is closed")
+		require.EqualError(t, err, "failed to hash the VRF key of account 1 on cuda:3 (reference): "+
+			"the device is closed")
 
 		_, states := files(t, out)
 		assert.Empty(t, states)

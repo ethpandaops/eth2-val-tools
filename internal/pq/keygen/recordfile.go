@@ -52,6 +52,26 @@ func (r *recordFile) Read(index uint64) ([]byte, error) {
 	return record, nil
 }
 
+// ReadAt returns the n bytes at the given offset within record index. Bytes that are not
+// within the file are zero.
+func (r *recordFile) ReadAt(index uint64, offset, n int) ([]byte, error) {
+	if offset < 0 || n < 0 || offset > r.size || n > r.size-offset {
+		return nil, fmt.Errorf("%d bytes at offset %d are not within a record of %d bytes of %s",
+			n, offset, r.size, r.f.Name())
+	}
+
+	data := make([]byte, n)
+
+	read, err := r.f.ReadAt(data, r.offset(index)+int64(offset))
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("failed to read record %d: %w", index, err)
+	}
+
+	clear(data[read:])
+
+	return data, nil
+}
+
 // Write stores record index, which must have the record size of the file.
 func (r *recordFile) Write(index uint64, record []byte) error {
 	if len(record) != r.size {

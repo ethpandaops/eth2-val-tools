@@ -1,16 +1,20 @@
 package vrf
 
-import "context"
+import (
+	"context"
 
-// Hasher hashes VRF trees. A hasher is used by one goroutine at a time.
+	"github.com/ethpandaops/eth2-val-tools/internal/pq"
+)
+
+// Hasher hashes VRF keys. A hasher is used by one goroutine at a time.
 type Hasher interface {
-	// Name says where the trees are hashed, for log lines.
+	// Name says where the keys are hashed, for log lines.
 	Name() string
 	// UsesCPU reports whether hashing saturates the CPU cores; the generator then
 	// does not build leanXMSS keys at the same time.
 	UsesCPU() bool
-	// TreeState hashes the tree of seed with the given depth.
-	TreeState(ctx context.Context, seed [32]byte, depth int) (State, error)
+	// Key hashes the key of seed over slots.
+	Key(ctx context.Context, seed [32]byte, slots pq.Range) (Key, error)
 	// Close releases what the hasher holds.
 	Close() error
 }
@@ -19,7 +23,7 @@ type cpuHasher struct{}
 
 var _ Hasher = (*cpuHasher)(nil)
 
-// NewCPUHasher returns the hasher that hashes trees on all CPU cores.
+// NewCPUHasher returns the hasher that hashes keys on all CPU cores.
 func NewCPUHasher() Hasher {
 	return &cpuHasher{}
 }
@@ -34,9 +38,9 @@ func (*cpuHasher) UsesCPU() bool {
 	return true
 }
 
-// TreeState implements Hasher.
-func (*cpuHasher) TreeState(ctx context.Context, seed [32]byte, depth int) (State, error) {
-	return ComputeState(ctx, seed, depth)
+// Key implements Hasher.
+func (*cpuHasher) Key(ctx context.Context, seed [32]byte, slots pq.Range) (Key, error) {
+	return ComputeKey(ctx, seed, slots)
 }
 
 // Close implements Hasher.

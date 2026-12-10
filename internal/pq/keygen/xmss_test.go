@@ -8,11 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/ethpandaops/eth2-val-tools/internal/pq"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/erc8517"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/erc8519"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/xmss"
@@ -42,9 +44,19 @@ func fileMode(t *testing.T, perm os.FileMode) os.FileMode {
 	return info.Mode()
 }
 
+func mustPubkey(t *testing.T, s string) [pubkeySize]byte {
+	t.Helper()
+
+	b, err := hex.DecodeString(s)
+	require.NoError(t, err)
+	require.Len(t, b, pubkeySize)
+
+	return [pubkeySize]byte(b)
+}
+
 func TestWriteKeystore(t *testing.T) {
 	accountSeed := mustHex32(t, testAccountSeed)
-	pubkey := mustHex32(t, testPubkey)
+	pubkey := mustPubkey(t, testPubkey)
 	pubHex := "0x" + testPubkey
 
 	t.Run("writes the password and the keystore", func(t *testing.T) {
@@ -63,11 +75,11 @@ func TestWriteKeystore(t *testing.T) {
 		assert.Len(t, entropy, 32)
 		assert.NotEqual(t, make([]byte, 32), entropy)
 
-		decrypted, err := erc8519.Decrypt(keystoreJSON, password)
+		decrypted, err := erc8519.Decrypt(keystoreJSON, password, testLeaves)
 		require.NoError(t, err)
 		assert.Equal(t, accountSeed, decrypted)
 
-		_, err = erc8519.Decrypt(keystoreJSON, append([]byte("x"), password...))
+		_, err = erc8519.Decrypt(keystoreJSON, append([]byte("x"), password...), testLeaves)
 		require.ErrorIs(t, err, erc8519.ErrInvalidPassword)
 
 		var parsed erc8519.Keystore
@@ -159,7 +171,7 @@ func TestWriteKeystore(t *testing.T) {
 		password := readFile(t, secretPath)
 		keystoreJSON := readFile(t, filepath.Join(out, "keys", pubHex, "voting-keystore.json"))
 
-		decrypted, err := erc8519.Decrypt(keystoreJSON, password)
+		decrypted, err := erc8519.Decrypt(keystoreJSON, password, testLeaves)
 		require.NoError(t, err)
 		assert.Equal(t, accountSeed, decrypted)
 	})
@@ -231,7 +243,7 @@ func (r xmssStageRun) run(ctx context.Context, t *testing.T) (*logrustest.Hook, 
 	stage := &xmssStage{log: log, cfg: r.cfg, keys: keys}
 
 	if r.cfg.XMSSCache {
-		stage.caches, err = openRecordFile(r.cachePath(), xmss.CacheSize)
+		stage.caches, err = openRecordFile(r.cachePath(), xmss.CacheSize(r.cfg.Leaves))
 		require.NoError(t, err)
 	}
 
@@ -254,7 +266,8 @@ func TestXMSSStageUnsupported(t *testing.T) {
 	for _, cache := range []bool{false, true} {
 		stage := xmssStageRun{cfg: Config{
 			Seed: testSeed(), ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 0, AccountMax: 3,
-			OutDir: keystoreDir(t), Keystores: true, XMSSCache: cache, MaxParallel: 1,
+			OutDir: keystoreDir(t), Leaves: testLeaves, Keystores: true, XMSSCache: cache,
+			MaxParallel: 1,
 		}}
 
 		hook, err := stage.run(context.Background(), t)
@@ -274,14 +287,17 @@ func TestXMSSStage(t *testing.T) {
 	seed := testSeed()
 	stage := xmssStageRun{cfg: Config{
 		Seed: seed, ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 0, AccountMax: 2,
-		OutDir: keystoreDir(t), Keystores: true, XMSSCache: true, MaxParallel: 2,
+		OutDir: keystoreDir(t), Leaves: testLeaves, Keystores: true, XMSSCache: true,
+		MaxParallel: 2,
 	}}
 
 	// The stage writes the first half of a key record and leaves the second half,
-	// the VRF root, to the other stage.
+	// the VRF root, to the other stage. A record without a public key is built.
 	roots := make([]byte, 2*KeyRecordSize)
-	for i := range roots {
-		roots[i] = 0x5a
+	for account := range 2 {
+		for i := pubkeySize; i < KeyRecordSize; i++ {
+			roots[account*KeyRecordSize+i] = 0x5a
+		}
 	}
 
 	require.NoError(t, os.WriteFile(stage.keyPath(), roots, 0o644))
@@ -293,14 +309,14 @@ func TestXMSSStage(t *testing.T) {
 	caches := readFile(t, stage.cachePath())
 
 	require.Len(t, keys, 2*KeyRecordSize)
-	require.Len(t, caches, 2*xmss.CacheSize)
+	require.Len(t, caches, 2*testCacheSize)
 
 	t.Run("public keys", func(t *testing.T) {
-		assert.Equal(t, testPubkey, hex.EncodeToString(keys[:32]))
-		assert.NotEqual(t, keys[:32], keys[64:96])
-		assert.NotEqual(t, roots[:32], keys[64:96])
-		assert.Equal(t, roots[32:64], keys[32:64])
-		assert.Equal(t, roots[32:64], keys[96:128])
+		assert.Equal(t, testPubkey, hex.EncodeToString(keys[:36]))
+		assert.NotEqual(t, keys[:36], keys[72:108])
+		assert.NotEqual(t, make([]byte, 36), keys[72:108])
+		assert.Equal(t, roots[36:72], keys[36:72])
+		assert.Equal(t, roots[36:72], keys[108:144])
 	})
 
 	t.Run("tree caches", func(t *testing.T) {
@@ -308,8 +324,8 @@ func TestXMSSStage(t *testing.T) {
 			seeds, err := erc8517.Derive(seed, 1, erc8517.RoleValidator, account)
 			require.NoError(t, err)
 
-			pubkey := [32]byte(keys[account*KeyRecordSize:])
-			cache := caches[account*xmss.CacheSize : (account+1)*xmss.CacheSize]
+			pubkey := [pubkeySize]byte(keys[account*KeyRecordSize:])
+			cache := caches[account*testCacheSize : (account+1)*testCacheSize]
 
 			require.NoError(t, xmss.VerifyCache(seeds.XMSS, pubkey, cache), "account %d", account)
 		}
@@ -324,7 +340,7 @@ func TestXMSSStage(t *testing.T) {
 
 	t.Run("keystores", func(t *testing.T) {
 		for account := range uint64(2) {
-			pubkey := hex.EncodeToString(keys[account*KeyRecordSize : account*KeyRecordSize+32])
+			pubkey := hex.EncodeToString(keys[account*KeyRecordSize : account*KeyRecordSize+36])
 
 			var parsed erc8519.Keystore
 
@@ -363,7 +379,7 @@ func TestXMSSStage(t *testing.T) {
 		// a hole for account 0.
 		plain := xmssStageRun{cfg: Config{
 			Seed: seed, ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 1, AccountMax: 2,
-			OutDir: keystoreDir(t), MaxParallel: 4,
+			OutDir: keystoreDir(t), Leaves: testLeaves, MaxParallel: 4,
 		}}
 
 		hook, err := plain.run(ctx, t)
@@ -371,9 +387,9 @@ func TestXMSSStage(t *testing.T) {
 
 		plainKeys := readFile(t, plain.keyPath())
 
-		require.Len(t, plainKeys, KeyRecordSize+32)
+		require.Len(t, plainKeys, KeyRecordSize+36)
 		assert.Equal(t, make([]byte, KeyRecordSize), plainKeys[:KeyRecordSize])
-		assert.Equal(t, keys[64:96], plainKeys[64:])
+		assert.Equal(t, keys[72:108], plainKeys[72:])
 
 		assert.NoFileExists(t, plain.cachePath())
 		assert.NoDirExists(t, filepath.Join(plain.cfg.OutDir, "keys"))
@@ -390,7 +406,7 @@ func TestXMSSStage(t *testing.T) {
 		// its public key is written by then, and no other key is started.
 		failing := xmssStageRun{cfg: Config{
 			Seed: seed, ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 0, AccountMax: 3,
-			OutDir: t.TempDir(), Keystores: true, MaxParallel: 1,
+			OutDir: t.TempDir(), Leaves: testLeaves, Keystores: true, MaxParallel: 1,
 		}}
 
 		hook, err := failing.run(ctx, t)
@@ -398,7 +414,166 @@ func TestXMSSStage(t *testing.T) {
 		require.ErrorContains(t, err, "failed to build the leanXMSS key of account 0: ")
 		require.ErrorContains(t, err, filepath.Join("secrets", "0x"+testPubkey))
 
-		assert.Equal(t, keys[:32], readFile(t, failing.keyPath()))
+		assert.Equal(t, keys[:36], readFile(t, failing.keyPath()))
 		assert.Empty(t, hook.AllEntries())
 	})
+
+	t.Run("keys over other leaves are other keys", func(t *testing.T) {
+		other := xmssStageRun{cfg: stage.cfg}
+		other.cfg.OutDir = keystoreDir(t)
+		other.cfg.Leaves = pq.Range{First: 0, Last: 2047}
+
+		_, err := other.run(ctx, t)
+		require.NoError(t, err)
+
+		otherKeys := readFile(t, other.keyPath())
+		otherCaches := readFile(t, other.cachePath())
+
+		// Two nodes of level 10 per key.
+		require.Len(t, otherCaches, 2*(8+2*18))
+		require.Len(t, otherKeys, KeyRecordSize+36)
+		assert.NotEqual(t, keys[:36], otherKeys[:36])
+		assert.NotEqual(t, keys[72:108], otherKeys[72:108])
+
+		seeds, err := erc8517.Derive(seed, 1, erc8517.RoleValidator, 1)
+		require.NoError(t, err)
+		require.NoError(t, xmss.VerifyCache(
+			seeds.XMSS, [pubkeySize]byte(otherKeys[72:108]), otherCaches[8+2*18:]))
+	})
+}
+
+// TestXMSSStageResume runs the stage on files of an earlier run: a key that is stored
+// is not built again.
+func TestXMSSStageResume(t *testing.T) {
+	requireXMSS(t)
+
+	ctx := context.Background()
+	config := func(cache bool) Config {
+		return Config{
+			Seed: testSeed(), ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 0, AccountMax: 3,
+			OutDir: keystoreDir(t), Leaves: testLeaves, Keystores: true, XMSSCache: cache,
+			MaxParallel: 2,
+		}
+	}
+
+	t.Run("with tree caches", func(t *testing.T) {
+		stage := xmssStageRun{cfg: config(true)}
+
+		_, err := stage.run(ctx, t)
+		require.NoError(t, err)
+
+		keys := readFile(t, stage.keyPath())
+		caches := readFile(t, stage.cachePath())
+
+		// Before the second run:
+		//   account 0 has a public key and a cache no key has: both are kept,
+		//   account 1 has lost its cache: the key is built again,
+		//   account 2 has lost its public key: the key is built again.
+		marked := append([]byte(nil), keys...)
+		marked[0] ^= 0xff
+		clear(marked[2*KeyRecordSize:])
+		require.NoError(t, os.WriteFile(stage.keyPath(), marked, 0o644))
+
+		markedCaches := append([]byte(nil), caches...)
+		markedCaches[8] ^= 0xff
+		clear(markedCaches[testCacheSize : 2*testCacheSize])
+		markedCaches[2*testCacheSize+8] ^= 0xff
+		require.NoError(t, os.WriteFile(stage.cachePath(), markedCaches, 0o644))
+
+		hook, err := stage.run(ctx, t)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"leanXMSS public key 3/3"}, messages(hook, ""))
+
+		keysAfter := readFile(t, stage.keyPath())
+		cachesAfter := readFile(t, stage.cachePath())
+
+		assert.Equal(t, marked[:36], keysAfter[:36])
+		assert.Equal(t, markedCaches[:testCacheSize], cachesAfter[:testCacheSize])
+		assert.Equal(t, keys[36:], keysAfter[36:])
+		assert.Equal(t, caches[testCacheSize:], cachesAfter[testCacheSize:])
+
+		// The account that kept its marked public key got a keystore under it.
+		assert.FileExists(t, filepath.Join(stage.cfg.OutDir, "keys",
+			"0x"+hex.EncodeToString(marked[:36]), "voting-keystore.json"))
+	})
+
+	t.Run("without tree caches", func(t *testing.T) {
+		stage := xmssStageRun{cfg: config(false)}
+
+		_, err := stage.run(ctx, t)
+		require.NoError(t, err)
+
+		keys := readFile(t, stage.keyPath())
+
+		marked := append([]byte(nil), keys...)
+		marked[0] ^= 0xff
+		clear(marked[KeyRecordSize : KeyRecordSize+36])
+		require.NoError(t, os.WriteFile(stage.keyPath(), marked, 0o644))
+
+		_, err = stage.run(ctx, t)
+		require.NoError(t, err)
+
+		keysAfter := readFile(t, stage.keyPath())
+
+		assert.Equal(t, marked[:36], keysAfter[:36])
+		assert.Equal(t, keys[36:], keysAfter[36:])
+	})
+
+	t.Run("tree caches asked for after a run without", func(t *testing.T) {
+		stage := xmssStageRun{cfg: config(false)}
+
+		_, err := stage.run(ctx, t)
+		require.NoError(t, err)
+
+		keys := readFile(t, stage.keyPath())
+
+		stage.cfg.XMSSCache = true
+
+		_, err = stage.run(ctx, t)
+		require.NoError(t, err)
+
+		assert.Equal(t, keys, readFile(t, stage.keyPath()))
+
+		caches := readFile(t, stage.cachePath())
+		require.Len(t, caches, 3*testCacheSize)
+
+		for account := range uint64(3) {
+			seeds, err := erc8517.Derive(testSeed(), 1, erc8517.RoleValidator, account)
+			require.NoError(t, err)
+			require.NoError(t, xmss.VerifyCache(seeds.XMSS,
+				[pubkeySize]byte(keys[account*KeyRecordSize:]),
+				caches[account*testCacheSize:(account+1)*testCacheSize]))
+		}
+	})
+}
+
+// TestXMSSStageCancel cancels the stage while keys are built: leanVM cannot stop a
+// build, so the stage gives the keys in the making up and returns at once.
+func TestXMSSStageCancel(t *testing.T) {
+	requireXMSS(t)
+
+	// 2^17 leaves take seconds per key.
+	stage := xmssStageRun{cfg: Config{
+		Seed: testSeed(), ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 0, AccountMax: 4,
+		OutDir: keystoreDir(t), Leaves: pq.Range{First: 0, Last: 1<<17 - 1}, Keystores: true,
+		XMSSCache: true, MaxParallel: 2,
+	}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	timer := time.AfterFunc(100*time.Millisecond, cancel)
+
+	defer timer.Stop()
+	defer cancel()
+
+	start := time.Now()
+	hook, err := stage.run(ctx, t)
+
+	require.Equal(t, context.Canceled, err)
+	assert.Less(t, time.Since(start), time.Second)
+	assert.Empty(t, hook.AllEntries())
+
+	// No key was finished: nothing is written.
+	assert.Empty(t, readFile(t, stage.keyPath()))
+	assert.Empty(t, readFile(t, stage.cachePath()))
+	assert.NoDirExists(t, filepath.Join(stage.cfg.OutDir, "keys"))
 }

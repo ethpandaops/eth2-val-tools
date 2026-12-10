@@ -19,6 +19,7 @@ import (
 
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu"
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu/gputest"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/vrf"
 )
 
@@ -68,16 +69,29 @@ func openWorker(t *testing.T, subtreeHeight int) gpu.Worker {
 	return worker
 }
 
-// requireState hashes the tree of seed on worker, through the verifying device hasher,
-// and compares the tree state with the one the CPU computes.
-func requireState(t *testing.T, worker gpu.Worker, seed [32]byte, depth int) {
+// requireKey hashes the key of seed over slots on worker, through the verifying device
+// hasher, and compares it with the one the CPU computes.
+func requireKey(t *testing.T, worker gpu.Worker, seed [32]byte, slots pq.Range) {
 	t.Helper()
 
 	// The hasher is not closed: that would close the worker.
-	got, err := vrf.NewDeviceHasher(worker).TreeState(t.Context(), seed, depth)
+	got, err := vrf.NewDeviceHasher(worker).Key(t.Context(), seed, slots)
 	require.NoError(t, err)
 
-	want, err := vrf.ComputeState(t.Context(), seed, depth)
+	want, err := vrf.ComputeKey(t.Context(), seed, slots)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
+// requireNodes hashes job on worker and compares its nodes with the reference worker's.
+func requireNodes(t *testing.T, worker gpu.Worker, job gpu.TreeJob) {
+	t.Helper()
+
+	got, err := worker.HashTree(t.Context(), job)
+	require.NoError(t, err)
+
+	want, err := gputest.NewReferenceWorker(worker.Info(), worker.SubtreeHeight()).
+		HashTree(t.Context(), job)
 	require.NoError(t, err)
 	require.Equal(t, want, got)
 }
@@ -134,7 +148,7 @@ func TestOpenEveryDevice(t *testing.T) {
 			assert.Equal(t, device.Info(), worker.Info())
 			assert.Equal(t, DefaultSubtreeHeight, worker.SubtreeHeight())
 
-			requireState(t, worker, testSeed("every device"), 10)
+			requireKey(t, worker, testSeed("every device"), pq.Range{Last: 1<<20 - 1})
 			require.NoError(t, worker.Close())
 		})
 	}
@@ -143,7 +157,7 @@ func TestOpenEveryDevice(t *testing.T) {
 func TestOpenRejects(t *testing.T) {
 	device := requireDevices(t)[0]
 
-	for _, height := range []int{-1, gpu.MaxSubtreeHeight + 1, 64} {
+	for _, height := range []int{-1, gpu.MinSubtreeHeight - 1, gpu.MaxSubtreeHeight + 1, 64} {
 		t.Run(fmt.Sprintf("subtree height %d", height), func(t *testing.T) {
 			worker, err := device.Open(t.Context(), testLog(), gpu.Options{SubtreeHeight: height})
 			require.ErrorContains(t, err, fmt.Sprintf("invalid gpu subtree height %d", height))
@@ -166,93 +180,76 @@ func TestOpenRejects(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, gpu.MaxSubtreeHeight, worker.SubtreeHeight())
 
-		// One kernel thread hashes the whole tree and the reduce kernel does not run.
-		// The device hasher hashes the first subtree again on the CPU, here the tree.
-		state, err := vrf.NewDeviceHasher(worker).TreeState(
-			t.Context(), testSeed("highest"), gpu.MaxSubtreeHeight)
-		require.NoError(t, err)
-		require.Len(t, state.Siblings, gpu.MaxSubtreeHeight)
+		// One kernel thread hashes a whole node of the job and the reduce kernel does
+		// not run.
+		requireNodes(t, worker, gpu.TreeJob{
+			Prefix: vrf.KernelPrefix(testSeed("highest")),
+			Height: gpu.MaxSubtreeHeight,
+			First:  1<<16 - 2,
+			Count:  2,
+		})
 		require.NoError(t, worker.Close())
 	})
 }
 
 func TestHashTreeRejects(t *testing.T) {
-	const subtreeHeight = 1
+	const subtreeHeight = 12
 
 	worker := openWorker(t, subtreeHeight)
 	prefix := vrf.KernelPrefix(testSeed("rejects"))
 
-	t.Run("tree buffer larger than the device memory", func(t *testing.T) {
-		// 2^30 subtrees need two buffers of 32 GiB: 65536 MiB.
-		const depth, needMiB = 31, 65536
-
-		info := worker.Info()
-		if info.Memory/mebibyte >= needMiB {
-			t.Skipf("%s has %d MiB: the tree buffer fits", info.Name, info.Memory/mebibyte)
-		}
-
-		result, err := worker.HashTree(t.Context(), gpu.TreeJob{Prefix: prefix, Depth: depth})
-		require.EqualError(t, err, fmt.Sprintf(
-			"the tree buffer needs %d MiB of gpu memory, %s has %d MiB: raise the subtree height (--gpu-subtree-height)",
-			needMiB, info.Name, info.Memory/mebibyte))
-		require.Nil(t, result)
-	})
-
 	tests := []struct {
-		name  string
-		depth int
-		want  string
+		name string
+		job  gpu.TreeJob
+		want string
 	}{
-		{"depth below the subtree height", 0, "invalid tree depth 0"},
-		{"negative depth", -3, "invalid tree depth -3"},
-		{"more subtrees than the kernel counts", 33, "invalid tree depth 33"},
+		{"layer below the subtrees", gpu.TreeJob{Height: 11, Count: 1}, "invalid layer height 11"},
+		{"negative height", gpu.TreeJob{Height: -3, Count: 1}, "invalid layer height -3"},
+		{"layer above the tree", gpu.TreeJob{Height: 33, Count: 1}, "invalid layer height 33"},
+		{"no nodes", gpu.TreeJob{Height: 14}, "invalid nodes"},
+		{"negative number of nodes", gpu.TreeJob{Height: 14, Count: -1}, "invalid nodes"},
+		{"first node past the layer", gpu.TreeJob{Height: 14, First: 1 << 18, Count: 1},
+			"invalid nodes"},
+		{"nodes past the end of the layer", gpu.TreeJob{Height: 14, First: 1<<18 - 1, Count: 2},
+			"invalid nodes"},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			result, err := worker.HashTree(t.Context(),
-				gpu.TreeJob{Prefix: prefix, Depth: test.depth})
+			test.job.Prefix = prefix
+
+			result, err := worker.HashTree(t.Context(), test.job)
 			require.ErrorContains(t, err, test.want)
 			require.Nil(t, result)
 		})
 	}
 
-	t.Run("subtree height above the depth", func(t *testing.T) {
-		deep := openWorker(t, 8)
-
-		result, err := deep.HashTree(t.Context(), gpu.TreeJob{Prefix: prefix, Depth: 7})
-		require.ErrorContains(t, err, "invalid gpu subtree height 8")
-		require.Nil(t, result)
-	})
-
 	// The worker hashes on after every rejected job.
-	requireState(t, worker, testSeed("rejects"), 9)
+	requireKey(t, worker, testSeed("rejects"), pq.Range{Last: 1<<24 - 1})
 }
 
 func TestDefaultSubtreeHeight(t *testing.T) {
 	worker := openWorker(t, 0)
 	require.Equal(t, DefaultSubtreeHeight, worker.SubtreeHeight())
 
-	// Depths in falling and rising order: the node buffer is reallocated every time
+	// Ranges in falling and rising order: the node buffer is reallocated every time
 	// but the last, which has the size of the one before.
-	for _, depth := range []int{20, DefaultSubtreeHeight, 13, 13} {
-		t.Run(fmt.Sprintf("depth %d", depth), func(t *testing.T) {
-			requireState(t, worker, testSeed("default height"), depth)
+	for _, last := range []uint32{1<<24 - 1, 1<<20 - 1, 1<<22 - 1, 1<<22 - 1} {
+		t.Run(fmt.Sprintf("%d slots", uint64(last)+1), func(t *testing.T) {
+			requireKey(t, worker, testSeed("default height"), pq.Range{Last: last})
 		})
 	}
 }
 
 func TestTwoWorkersOnOneDevice(t *testing.T) {
-	const (
-		depth  = 14
-		rounds = 3
-	)
+	const rounds = 3
 
-	workers := []gpu.Worker{openWorker(t, 5), openWorker(t, 7)}
+	slots := pq.Range{First: 1 << 30, Last: 1<<30 + 1<<22 - 1}
+	workers := []gpu.Worker{openWorker(t, 10), openWorker(t, 11)}
 
 	type outcome struct {
-		state vrf.State
-		err   error
+		key vrf.Key
+		err error
 	}
 
 	outcomes := make([][]outcome, len(workers))
@@ -267,8 +264,8 @@ func TestTwoWorkersOnOneDevice(t *testing.T) {
 
 			for round := range rounds {
 				seed := testSeed(fmt.Sprintf("two workers %d", round))
-				state, err := hasher.TreeState(t.Context(), seed, depth)
-				outcomes[i][round] = outcome{state: state, err: err}
+				key, err := hasher.Key(t.Context(), seed, slots)
+				outcomes[i][round] = outcome{key: key, err: err}
 			}
 		})
 	}
@@ -276,12 +273,12 @@ func TestTwoWorkersOnOneDevice(t *testing.T) {
 	wg.Wait()
 
 	for round := range rounds {
-		want, err := vrf.ComputeState(t.Context(), testSeed(fmt.Sprintf("two workers %d", round)), depth)
+		want, err := vrf.ComputeKey(t.Context(), testSeed(fmt.Sprintf("two workers %d", round)), slots)
 		require.NoError(t, err)
 
 		for i := range workers {
 			require.NoError(t, outcomes[i][round].err)
-			require.Equal(t, want, outcomes[i][round].state, "worker %d round %d", i, round)
+			require.Equal(t, want, outcomes[i][round].key, "worker %d round %d", i, round)
 		}
 	}
 }
@@ -289,21 +286,25 @@ func TestTwoWorkersOnOneDevice(t *testing.T) {
 func TestConcurrentHashTree(t *testing.T) {
 	const callers = 8
 
-	worker := openWorker(t, 4)
-	depths := []int{9, 12, 6, 11}
+	worker := openWorker(t, gpu.MinSubtreeHeight)
+	heights := []int{11, 13, 10, 12}
 
+	jobs := make([]gpu.TreeJob, callers)
 	results := make([]*gpu.TreeResult, callers)
 	errs := make([]error, callers)
 
 	var wg sync.WaitGroup
 
 	for i := range callers {
+		jobs[i] = gpu.TreeJob{
+			Prefix: vrf.KernelPrefix(testSeed(fmt.Sprintf("concurrent %d", i))),
+			Height: heights[i%len(heights)],
+			First:  uint64(100 * i),
+			Count:  1 + i%3,
+		}
+
 		wg.Go(func() {
-			job := gpu.TreeJob{
-				Prefix: vrf.KernelPrefix(testSeed(fmt.Sprintf("concurrent %d", i))),
-				Depth:  depths[i%len(depths)],
-			}
-			results[i], errs[i] = worker.HashTree(t.Context(), job)
+			results[i], errs[i] = worker.HashTree(t.Context(), jobs[i])
 		})
 	}
 
@@ -314,10 +315,7 @@ func TestConcurrentHashTree(t *testing.T) {
 	for i := range callers {
 		require.NoError(t, errs[i])
 
-		want, err := reference.HashTree(t.Context(), gpu.TreeJob{
-			Prefix: vrf.KernelPrefix(testSeed(fmt.Sprintf("concurrent %d", i))),
-			Depth:  depths[i%len(depths)],
-		})
+		want, err := reference.HashTree(t.Context(), jobs[i])
 		require.NoError(t, err)
 		require.Equal(t, want, results[i], "caller %d", i)
 	}
@@ -341,20 +339,29 @@ func (c *expiringContext) Err() error {
 }
 
 func TestCancelBetweenLaunches(t *testing.T) {
-	worker := openWorker(t, 4)
-	job := gpu.TreeJob{Prefix: vrf.KernelPrefix(testSeed("between launches")), Depth: 12}
-
 	// Err is asked once by HashTree, once at the start of the job on the worker thread
-	// and once before each of the 8 subtree launches. The job is stopped before every
-	// launch in turn; with 10 answers it runs to its end.
-	for calls := int32(1); calls <= 10; calls++ {
+	// and once before each of the subtree launches. The job is stopped before every
+	// launch in turn; with one answer more it runs to its end.
+	const answers = 2 + subtreeParts
+
+	// A job of the smallest number of subtrees that is split into all its launches.
+	worker := openWorker(t, gpu.MinSubtreeHeight)
+	slots := pq.Range{Last: 1<<22 - 1}
+	job := gpu.TreeJob{
+		Prefix: vrf.KernelPrefix(testSeed("between launches")),
+		Height: gpu.MaxSubtreeHeight,
+		First:  5,
+		Count:  subtreeParts * gpu.MinPartSubtrees >> (gpu.MaxSubtreeHeight - gpu.MinSubtreeHeight),
+	}
+
+	for calls := int32(1); calls <= answers; calls++ {
 		t.Run(fmt.Sprintf("%d calls", calls), func(t *testing.T) {
 			ctx := &expiringContext{Context: t.Context()}
 			ctx.calls.Store(calls)
 
 			result, err := worker.HashTree(ctx, job)
 
-			if calls == 10 {
+			if calls == answers {
 				require.NoError(t, err)
 				require.NotNil(t, result)
 
@@ -365,16 +372,18 @@ func TestCancelBetweenLaunches(t *testing.T) {
 			require.Nil(t, result)
 
 			// The stopped job left part of level 0 unwritten: the next one is complete.
-			requireState(t, worker, testSeed("between launches"), 12)
+			requireKey(t, worker, testSeed("between launches"), slots)
 		})
 	}
 }
 
 func TestCancelDuringJob(t *testing.T) {
-	const depth = 24
-
 	worker := openWorker(t, 0)
-	prefix := vrf.KernelPrefix(testSeed("cancel during job"))
+	job := gpu.TreeJob{
+		Prefix: vrf.KernelPrefix(testSeed("cancel during job")),
+		Height: 16,
+		Count:  1 << 10,
+	}
 
 	// The job is cancelled at different points of its run. Whether a call still
 	// finishes depends on the speed of the device: both outcomes are valid, a third
@@ -387,7 +396,7 @@ func TestCancelDuringJob(t *testing.T) {
 			defer timer.Stop()
 			defer cancel()
 
-			result, err := worker.HashTree(ctx, gpu.TreeJob{Prefix: prefix, Depth: depth})
+			result, err := worker.HashTree(ctx, job)
 			if err != nil {
 				require.ErrorIs(t, err, context.Canceled)
 				require.Nil(t, result)
@@ -395,17 +404,17 @@ func TestCancelDuringJob(t *testing.T) {
 				return
 			}
 
-			require.Len(t, result.Siblings, depth-worker.SubtreeHeight())
+			require.Len(t, result.Nodes, job.Count)
 		})
 	}
 
 	// The worker stopped the cancelled jobs and hashes correctly afterwards.
-	requireState(t, worker, testSeed("after cancel"), 12)
+	requireKey(t, worker, testSeed("after cancel"), pq.Range{Last: 1<<22 - 1})
 }
 
 func TestClose(t *testing.T) {
 	device := requireDevices(t)[0]
-	job := gpu.TreeJob{Prefix: vrf.KernelPrefix(testSeed("close")), Depth: 12}
+	job := gpu.TreeJob{Prefix: vrf.KernelPrefix(testSeed("close")), Height: 12, Count: 4}
 
 	t.Run("idempotent", func(t *testing.T) {
 		worker, err := device.Open(t.Context(), testLog(), gpu.Options{})
@@ -455,8 +464,8 @@ func TestClose(t *testing.T) {
 						return
 					}
 
-					if len(result.Siblings) != job.Depth-worker.SubtreeHeight() {
-						failures <- fmt.Errorf("got %d siblings", len(result.Siblings))
+					if len(result.Nodes) != job.Count {
+						failures <- fmt.Errorf("got %d nodes", len(result.Nodes))
 
 						return
 					}

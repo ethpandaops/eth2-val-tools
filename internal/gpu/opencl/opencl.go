@@ -24,9 +24,9 @@ import (
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu/kernel"
 )
 
-// DefaultSubtreeHeight is the subtree height of a worker opened without one: a 512 MiB
-// tree buffer at depth 31.
-const DefaultSubtreeHeight = 8
+// DefaultSubtreeHeight is the subtree height of a worker opened without one: a 318 MiB
+// tree buffer for the key over all slots.
+const DefaultSubtreeHeight = 10
 
 // Environment variables of the backend.
 const (
@@ -42,16 +42,13 @@ const (
 	buildOptions = "-cl-std=CL1.2"
 	// maxLocalSize is the work-group size of a launch, where the device allows it.
 	maxLocalSize = 64
-	// subtreeParts is the number of launches the subtrees of a tree are hashed in, so
+	// subtreeParts is the number of launches the subtrees of a job are hashed in, so
 	// that a cancelled job stops soon and no launch runs for long.
-	subtreeParts = 8
-	// nodeSize is the size of a tree node in bytes.
-	nodeSize = 32
+	subtreeParts = 16
+	// nodeSize is the size of a tree node in a device buffer, in bytes.
+	nodeSize = gpu.NodeBufferSize
 	// prefixSize is the size of the absorbed VRF_SECRET block prefix: 7 lanes.
 	prefixSize = 7 * 8
-	// maxTopLevels is the largest number of levels above the subtrees: the kernels
-	// address subtrees and nodes with 32 bits.
-	maxTopLevels = 31
 
 	mebibyte = 1 << 20
 )
@@ -296,7 +293,7 @@ func (d *device) Open(
 		subtreeHeight = DefaultSubtreeHeight
 	}
 
-	if err := gpu.ValidateSubtreeHeight(subtreeHeight, gpu.MaxSubtreeHeight); err != nil {
+	if err := gpu.ValidateSubtreeHeight(subtreeHeight); err != nil {
 		return nil, err
 	}
 
@@ -311,6 +308,7 @@ func (d *device) Open(
 		info:          d.info,
 		subtreeHeight: subtreeHeight,
 		maxAlloc:      d.maxAlloc,
+		minPart:       gpu.MinPartSubtrees,
 		localSize:     d.localSize,
 	}
 
@@ -338,6 +336,8 @@ type worker struct {
 	subtreeHeight int
 	maxAlloc      uint64
 	localSize     uintptr
+	// minPart is the smallest number of subtrees one launch of a split job hashes.
+	minPart uint64
 
 	mu        sync.Mutex
 	closed    bool
@@ -570,9 +570,9 @@ func (w *worker) SubtreeHeight() int {
 	return w.subtreeHeight
 }
 
-// HashTree implements gpu.Worker. The node buffer holds every level above the subtrees:
-// the subtree roots at nodes [0, subtrees), then each next level behind the one before,
-// 2*subtrees nodes in all.
+// HashTree implements gpu.Worker. The node buffer holds every level from the subtrees up
+// to the nodes of the job: the subtree roots first, then each next level behind the one
+// before.
 func (w *worker) HashTree(ctx context.Context, job gpu.TreeJob) (*gpu.TreeResult, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -585,19 +585,12 @@ func (w *worker) HashTree(ctx context.Context, job gpu.TreeJob) (*gpu.TreeResult
 		return nil, err
 	}
 
-	if err := gpu.ValidateSubtreeHeight(w.subtreeHeight, job.Depth); err != nil {
+	layout, err := gpu.NewLayout(job, w.subtreeHeight)
+	if err != nil {
 		return nil, err
 	}
 
-	top := job.Depth - w.subtreeHeight
-	if top > maxTopLevels {
-		return nil, fmt.Errorf("a tree of depth %d needs a subtree height of at least %d",
-			job.Depth, job.Depth-maxTopLevels)
-	}
-
-	subtrees := uint64(1) << top
-
-	if err := w.ensureNodes(2 * subtrees * nodeSize); err != nil {
+	if err := w.ensureNodes(layout.Nodes() * nodeSize); err != nil {
 		return nil, err
 	}
 
@@ -605,12 +598,11 @@ func (w *worker) HashTree(ctx context.Context, job gpu.TreeJob) (*gpu.TreeResult
 		return nil, err
 	}
 
-	if err := w.hashSubtrees(ctx, subtrees); err != nil {
+	if err := w.hashSubtrees(ctx, layout); err != nil {
 		return nil, err
 	}
 
-	levels, err := w.reduceLevels(top, subtrees)
-	if err != nil {
+	if err := w.reduceLevels(layout); err != nil {
 		return nil, err
 	}
 
@@ -618,23 +610,16 @@ func (w *worker) HashTree(ctx context.Context, job gpu.TreeJob) (*gpu.TreeResult
 		return nil, err
 	}
 
-	result := &gpu.TreeResult{Siblings: make([][32]byte, top)}
+	offset, count := layout.Level(layout.Top())
+	buffer := make([]byte, count*nodeSize)
 
-	if err := w.readNode(0, &result.FirstSubtree); err != nil {
+	// The lanes of a node are little-endian on the device, so its bytes are the bytes
+	// of the hash.
+	if err := w.lib.readBuffer(w.queue, w.nodes, uintptr(offset*nodeSize), buffer); err != nil {
 		return nil, err
 	}
 
-	for k := range top {
-		if err := w.readNode(levels[k]+1, &result.Siblings[k]); err != nil {
-			return nil, err
-		}
-	}
-
-	if err := w.readNode(levels[top], &result.Root); err != nil {
-		return nil, err
-	}
-
-	return result, nil
+	return &gpu.TreeResult{Nodes: gpu.NodesFromBuffer(buffer)}, nil
 }
 
 // ensureNodes makes the node buffer size bytes large. The buffer of the job before is
@@ -685,29 +670,25 @@ func (w *worker) writePrefix(prefix [7]uint64) error {
 
 // hashSubtrees runs the subtree kernel over all subtrees, in subtreeParts launches. It
 // waits for each launch and stops between two of them when ctx is cancelled.
-func (w *worker) hashSubtrees(ctx context.Context, subtrees uint64) error {
-	parts := uint64(subtreeParts)
-	if subtrees < parts {
-		parts = 1
-	}
-
-	count := subtrees / parts
-
+func (w *worker) hashSubtrees(ctx context.Context, layout gpu.Layout) error {
 	if err := errors.Join(
 		w.lib.setArgMem(w.subtree, 0, w.prefix),
 		w.lib.setArgMem(w.subtree, 1, w.nodes),
-		w.lib.setArgUint32(w.subtree, 3, uint32(count)),
-		w.lib.setArgUint32(w.subtree, 4, uint32(w.subtreeHeight)),
+		w.lib.setArgUint32(w.subtree, 2, layout.FirstSubtree),
+		w.lib.setArgUint32(w.subtree, 5, uint32(layout.SubtreeHeight)),
 	); err != nil {
 		return err
 	}
 
-	for part := range parts {
-		if err := w.lib.setArgUint32(w.subtree, 2, uint32(part*count)); err != nil {
+	for _, part := range layout.Parts(subtreeParts, w.minPart) {
+		if err := errors.Join(
+			w.lib.setArgUint32(w.subtree, 3, part.Base),
+			w.lib.setArgUint32(w.subtree, 4, part.Count),
+		); err != nil {
 			return err
 		}
 
-		if err := w.launch(w.subtree, count); err != nil {
+		if err := w.launch(w.subtree, uint64(part.Count)); err != nil {
 			return err
 		}
 
@@ -724,44 +705,35 @@ func (w *worker) hashSubtrees(ctx context.Context, subtrees uint64) error {
 }
 
 // reduceLevels runs the reduce kernel once per level above the subtree roots and waits
-// for all of them. It returns the node offset of every level: levels[0] is the level of
-// the subtree roots, levels[top] the root.
-func (w *worker) reduceLevels(top int, subtrees uint64) ([]uint64, error) {
-	levels := make([]uint64, top+1)
-
+// for all of them.
+func (w *worker) reduceLevels(layout gpu.Layout) error {
 	if err := w.lib.setArgMem(w.reduce, 0, w.nodes); err != nil {
-		return nil, err
+		return err
 	}
 
-	width := subtrees
-
-	for k := range top {
-		levels[k+1] = levels[k] + width
-		width /= 2
+	for k := range layout.Top() {
+		in, _ := layout.Level(k)
+		out, width := layout.Level(k + 1)
 
 		if err := errors.Join(
-			w.lib.setArgUint32(w.reduce, 1, uint32(levels[k])),
-			w.lib.setArgUint32(w.reduce, 2, uint32(levels[k+1])),
+			w.lib.setArgUint32(w.reduce, 1, uint32(in)),
+			w.lib.setArgUint32(w.reduce, 2, uint32(out)),
 			w.lib.setArgUint32(w.reduce, 3, uint32(width)),
 		); err != nil {
-			return nil, err
+			return err
 		}
 
 		if err := w.launch(w.reduce, width); err != nil {
-			return nil, err
+			return err
 		}
 
 		// Start the level on the device while the next one is set up.
 		if err := clError("clFlush", w.lib.flush(w.queue)); err != nil {
-			return nil, err
+			return err
 		}
 	}
 
-	if err := clError("clFinish", w.lib.finish(w.queue)); err != nil {
-		return nil, err
-	}
-
-	return levels, nil
+	return clError("clFinish", w.lib.finish(w.queue))
 }
 
 // launch enqueues kernel for count work-items. The global size is rounded up to the
@@ -772,12 +744,6 @@ func (w *worker) launch(kernel uintptr, count uint64) error {
 
 	return clError("clEnqueueNDRangeKernel", w.lib.enqueueNDRangeKernel(w.queue, kernel, 1,
 		nil, &global, &local, 0, nil, nil))
-}
-
-// readNode reads the node at the given node offset. The lanes of a node are
-// little-endian on the device, so its bytes are the bytes of the hash.
-func (w *worker) readNode(offset uint64, node *[32]byte) error {
-	return w.lib.readBuffer(w.queue, w.nodes, uintptr(offset*nodeSize), node[:])
 }
 
 // Close implements gpu.Worker. A second call does nothing.

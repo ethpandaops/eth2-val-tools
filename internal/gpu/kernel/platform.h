@@ -14,7 +14,8 @@
  *   PQVRF_FN                  qualifier of every function in vrf.h
  *   PQVRF_CONST               qualifier of a file-scope constant table
  *   PQVRF_MAX_SUBTREE_HEIGHT  highest subtree height a kernel accepts, equals
- *                             gpu.MaxSubtreeHeight on the Go side
+ *                             gpu.MaxSubtreeHeight on the Go side. The lowest is
+ *                             PQVRF_BATCH_LOG of vrf.h, gpu.MinSubtreeHeight.
  *
  * The committed CUDA fatbin is built from platform.h, vrf.h and vrf.cu: after an edit of
  * one of them run 'make kernels-docker' in the repository root and commit fatbin/.

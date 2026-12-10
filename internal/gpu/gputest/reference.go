@@ -19,7 +19,7 @@ import (
 )
 
 // DefaultSubtreeHeight is the subtree height of a reference device opened without one.
-const DefaultSubtreeHeight = 4
+const DefaultSubtreeHeight = gpu.MinSubtreeHeight
 
 // errClosed is returned by a worker that was closed.
 var errClosed = errors.New("the reference worker is closed")
@@ -60,12 +60,9 @@ func (w *referenceWorker) HashTree(ctx context.Context, job gpu.TreeJob) (*gpu.T
 		return nil, errClosed
 	}
 
-	if err := gpu.ValidateSubtreeHeight(w.subtreeHeight, job.Depth); err != nil {
+	layout, err := gpu.NewLayout(job, w.subtreeHeight)
+	if err != nil {
 		return nil, err
-	}
-
-	if job.Depth > vrf.TreeDepth {
-		return nil, errors.New("the tree is deeper than a VRF tree")
 	}
 
 	seed, err := prefixSeed(job.Prefix)
@@ -74,28 +71,24 @@ func (w *referenceWorker) HashTree(ctx context.Context, job gpu.TreeJob) (*gpu.T
 	}
 
 	// The subtree kernel: one root per subtree.
-	top := job.Depth - w.subtreeHeight
-	level := make([][32]byte, 1<<top)
+	level := make([]gpu.Node, layout.Subtrees())
 
 	for i := range level {
-		level[i], err = vrf.Node(ctx, seed, w.subtreeHeight, uint64(i))
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		level[i], err = vrf.Subtree(seed, w.subtreeHeight, uint64(layout.FirstSubtree)+uint64(i))
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	result := &gpu.TreeResult{
-		FirstSubtree: level[0],
-		Siblings:     make([][32]byte, 0, top),
-	}
-
 	// The reduce kernel: one launch per level, pairs in, parents out.
-	for len(level) > 1 {
+	for range layout.Top() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-
-		result.Siblings = append(result.Siblings, level[1])
 
 		for i := range len(level) / 2 {
 			level[i] = vrf.HashPair(level[2*i], level[2*i+1])
@@ -104,9 +97,7 @@ func (w *referenceWorker) HashTree(ctx context.Context, job gpu.TreeJob) (*gpu.T
 		level = level[:len(level)/2]
 	}
 
-	result.Root = level[0]
-
-	return result, nil
+	return &gpu.TreeResult{Nodes: level}, nil
 }
 
 // Close implements gpu.Worker.
@@ -119,7 +110,7 @@ func (w *referenceWorker) Close() error {
 	return nil
 }
 
-// prefixSeed recovers the VRF seed from the absorbed block of leaf 0. The kernels
+// prefixSeed recovers the VRF seed from the absorbed block of secret batch 0. The kernels
 // work on the lanes as they are; the reference hashes with vrf, which starts from the
 // seed, and therefore accepts nothing but a block as vrf.KernelPrefix builds it.
 func prefixSeed(prefix [7]uint64) ([32]byte, error) {
@@ -133,7 +124,7 @@ func prefixSeed(prefix [7]uint64) ([32]byte, error) {
 	copy(seed[:], block[10:42])
 
 	if prefix != vrf.KernelPrefix(seed) {
-		return seed, errors.New("the job prefix is not the VRF_SECRET block of leaf 0")
+		return seed, errors.New("the job prefix is not the VRF_SECRET block of secret batch 0")
 	}
 
 	return seed, nil
@@ -168,7 +159,7 @@ func (d *referenceDevice) Open(
 		subtreeHeight = DefaultSubtreeHeight
 	}
 
-	if err := gpu.ValidateSubtreeHeight(subtreeHeight, gpu.MaxSubtreeHeight); err != nil {
+	if err := gpu.ValidateSubtreeHeight(subtreeHeight); err != nil {
 		return nil, err
 	}
 

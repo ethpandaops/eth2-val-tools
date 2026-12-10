@@ -10,7 +10,6 @@
 package metal
 
 import (
-	"encoding/binary"
 	"fmt"
 
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu"
@@ -19,8 +18,8 @@ import (
 const (
 	// prefixLanes is the number of 32-bit words of a job prefix: 7 lanes, 2 each.
 	prefixLanes = 14
-	// nodeLanes is the number of 32-bit words of a node: 4 lanes, 2 each.
-	nodeLanes = 8
+	// nodeLanes is the number of 32-bit words of a node: 5 lanes, 2 each.
+	nodeLanes = 2 * gpu.NodeLanes
 )
 
 // interleave splits v into the word of its even bits (bit i is bit 2i of v) and the
@@ -55,36 +54,29 @@ func prefixToLanes(prefix [7]uint64) [prefixLanes]uint32 {
 	return lanes
 }
 
-// nodeFromLanes converts the first 8 words, a node as the shader stores it (the 4
-// little-endian lanes of the digest, interleaved), into the 32 bytes of the node.
-func nodeFromLanes(words []uint32) [32]byte {
-	var node [32]byte
-	for lane := range nodeLanes / 2 {
-		binary.LittleEndian.PutUint64(node[8*lane:],
-			deinterleave(words[2*lane], words[2*lane+1]))
+// nodeFromLanes converts the first 10 words, a node as the shader stores it (the 5
+// little-endian lanes of the node, interleaved), into the 36 bytes of the node.
+func nodeFromLanes(words []uint32) gpu.Node {
+	var lanes [gpu.NodeLanes]uint64
+	for lane := range lanes {
+		lanes[lane] = deinterleave(words[2*lane], words[2*lane+1])
 	}
 
-	return node
+	return gpu.NodeFromLanes(lanes[:])
 }
 
-// resultFromLanes converts what the launcher returns for a tree with top levels
-// above the subtrees into the result of the job. words holds top+2 nodes: the root
-// of the first subtree, node 1 of each of the top levels from the bottom up, and the
-// root of the tree.
-func resultFromLanes(words []uint32, top int) (*gpu.TreeResult, error) {
-	if top < 0 || len(words) != nodeLanes*(top+2) {
-		return nil, fmt.Errorf("metal returned %d words for %d levels, want %d",
-			len(words), top, nodeLanes*(top+2))
+// resultFromLanes converts what the launcher returns for a job of count nodes into the
+// result of the job. words holds the count nodes in order.
+func resultFromLanes(words []uint32, count int) (*gpu.TreeResult, error) {
+	if count < 1 || len(words) != nodeLanes*count {
+		return nil, fmt.Errorf("metal returned %d words for %d nodes, want %d",
+			len(words), count, nodeLanes*count)
 	}
 
-	result := &gpu.TreeResult{
-		FirstSubtree: nodeFromLanes(words),
-		Siblings:     make([][32]byte, top),
-		Root:         nodeFromLanes(words[nodeLanes*(top+1):]),
-	}
+	result := &gpu.TreeResult{Nodes: make([]gpu.Node, count)}
 
-	for k := range result.Siblings {
-		result.Siblings[k] = nodeFromLanes(words[nodeLanes*(k+1):])
+	for i := range result.Nodes {
+		result.Nodes[i] = nodeFromLanes(words[nodeLanes*i:])
 	}
 
 	return result, nil

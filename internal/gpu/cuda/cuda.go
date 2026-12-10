@@ -13,7 +13,6 @@ package cuda
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"runtime"
@@ -27,7 +26,7 @@ import (
 )
 
 // DefaultSubtreeHeight is the subtree height of a worker opened without one.
-const DefaultSubtreeHeight = 6
+const DefaultSubtreeHeight = 10
 
 const (
 	// vendor is the vendor every device of this backend reports.
@@ -35,18 +34,13 @@ const (
 	// blockSize is the thread block size of a launch. The kernels return at once for
 	// threads beyond the count they are given, so grids are rounded up to it.
 	blockSize = 256
-	// subtreeParts is the number of launches the subtrees of one tree are split into,
+	// subtreeParts is the number of launches the subtrees of one job are split into,
 	// which bounds the time of one launch and lets a job stop between them.
-	subtreeParts = 8
-	// nodeSize is the size of a tree node in bytes: 4 keccak lanes.
-	nodeSize = 32
-	// nodeLanes is the number of 64-bit lanes of a tree node.
-	nodeLanes = 4
+	subtreeParts = 16
+	// nodeSize is the size of a tree node in a device buffer, in bytes.
+	nodeSize = gpu.NodeBufferSize
 	// prefixSize is the size of the job prefix in bytes: 7 keccak lanes.
 	prefixSize = 56
-	// maxTop is the highest number of levels above the subtrees: the kernels count
-	// subtrees in 32 bits.
-	maxTop = 31
 	// deviceNameSize is the size of the buffer a device name is read into.
 	deviceNameSize = 256
 	// mebibyte is the unit device memory is reported in.
@@ -180,7 +174,7 @@ func (d *device) Open(
 		subtreeHeight = DefaultSubtreeHeight
 	}
 
-	if err := gpu.ValidateSubtreeHeight(subtreeHeight, gpu.MaxSubtreeHeight); err != nil {
+	if err := gpu.ValidateSubtreeHeight(subtreeHeight); err != nil {
 		return nil, err
 	}
 
@@ -340,13 +334,14 @@ func (w *worker) run(s *session, opened chan<- error) {
 // parameter list as an array of pointers to the values; both live here, in the heap
 // allocated session, so that they have a fixed address for the duration of a call.
 type launchArgs struct {
-	// subtree(pre, out, base, count, subh)
+	// subtree(pre, out, first, base, count, subh)
 	prefix  uint64
 	nodes   uint64
+	first   uint32
 	base    uint32
 	count   uint32
 	height  uint32
-	subtree [5]unsafe.Pointer
+	subtree [6]unsafe.Pointer
 
 	// reduce(in, out, count)
 	in     uint64
@@ -359,9 +354,10 @@ type launchArgs struct {
 //
 //nolint:gosec // G103: the driver takes a parameter list as untyped pointers to the values
 func (a *launchArgs) bind() {
-	a.subtree = [5]unsafe.Pointer{
+	a.subtree = [6]unsafe.Pointer{
 		unsafe.Pointer(&a.prefix),
 		unsafe.Pointer(&a.nodes),
+		unsafe.Pointer(&a.first),
 		unsafe.Pointer(&a.base),
 		unsafe.Pointer(&a.count),
 		unsafe.Pointer(&a.height),
@@ -390,8 +386,7 @@ type session struct {
 	nodes     uint64  // CUdeviceptr of the node buffer
 	nodesSize uint64  // bytes, 0 when there is none
 
-	args  launchArgs
-	lanes [nodeLanes]uint64 // one node on its way back from the device
+	args launchArgs
 }
 
 // open binds the primary context of the device to the thread and loads the kernel.
@@ -494,7 +489,7 @@ func (s *session) freeNodes() error {
 }
 
 // resizeNodes makes the node buffer size bytes long. It is reallocated only when the
-// size changes: trees of one depth, the normal case, reuse it.
+// size changes: keys over one range of slots, the normal case, reuse it.
 func (s *session) resizeNodes(size uint64) error {
 	if s.nodesSize == size {
 		return nil
@@ -525,32 +520,18 @@ func (s *session) resizeNodes(size uint64) error {
 
 // hashTree runs one job: the subtree kernel writes the root of every subtree to level 0
 // of the node buffer, the reduce kernel hashes each level into the next one behind it,
-// and the nodes of the result are read back.
+// and the nodes of the last level, those of the job, are read back.
 func (s *session) hashTree(ctx context.Context, job gpu.TreeJob) (*gpu.TreeResult, error) {
-	if err := gpu.ValidateSubtreeHeight(s.subtreeHeight, job.Depth); err != nil {
+	layout, err := gpu.NewLayout(job, s.subtreeHeight)
+	if err != nil {
 		return nil, err
-	}
-
-	top := job.Depth - s.subtreeHeight
-	if top > maxTop {
-		return nil, fmt.Errorf("invalid tree depth %d: a subtree height of %d allows up to %d",
-			job.Depth, s.subtreeHeight, s.subtreeHeight+maxTop)
 	}
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	// Level k has subtrees >> k nodes and starts at node offsets[k]; all levels
-	// together are just short of twice the first one.
-	subtrees := uint64(1) << top
-	offsets := make([]uint64, top+1)
-
-	for k := 1; k <= top; k++ {
-		offsets[k] = offsets[k-1] + subtrees>>(k-1)
-	}
-
-	if err := s.resizeNodes(2 * subtrees * nodeSize); err != nil {
+	if err := s.resizeNodes(layout.Nodes() * nodeSize); err != nil {
 		return nil, err
 	}
 
@@ -558,55 +539,35 @@ func (s *session) hashTree(ctx context.Context, job gpu.TreeJob) (*gpu.TreeResul
 		return nil, s.drv.wrap("cuMemcpyHtoD_v2", rc)
 	}
 
-	if err := s.launchSubtrees(ctx, subtrees); err != nil {
+	if err := s.launchSubtrees(ctx, layout); err != nil {
 		return nil, err
 	}
 
-	if err := s.launchReduce(subtrees, offsets); err != nil {
+	if err := s.launchReduce(layout); err != nil {
 		return nil, err
 	}
 
-	result := &gpu.TreeResult{Siblings: make([][32]byte, top)}
+	offset, count := layout.Level(layout.Top())
 
-	var err error
-
-	if result.FirstSubtree, err = s.readNode(0); err != nil {
-		return nil, err
-	}
-
-	for k := range top {
-		if result.Siblings[k], err = s.readNode(offsets[k] + 1); err != nil {
-			return nil, err
-		}
-	}
-
-	if result.Root, err = s.readNode(offsets[top]); err != nil {
-		return nil, err
-	}
-
-	return result, nil
+	return s.readNodes(offset, count)
 }
 
 // launchSubtrees hashes all subtrees into level 0, in parts, and waits for each part.
 // It returns ctx.Err() between two parts when ctx is cancelled: no kernel is running
 // then.
-func (s *session) launchSubtrees(ctx context.Context, subtrees uint64) error {
-	parts := uint64(subtreeParts)
-	if subtrees < subtreeParts {
-		parts = 1
-	}
-
+func (s *session) launchSubtrees(ctx context.Context, layout gpu.Layout) error {
 	s.args.prefix = s.prefix
 	s.args.nodes = s.nodes
-	s.args.count = uint32(subtrees / parts)
-	s.args.height = uint32(s.subtreeHeight)
+	s.args.first = layout.FirstSubtree
+	s.args.height = uint32(layout.SubtreeHeight)
 
-	for part := range parts {
+	for _, part := range layout.Parts(subtreeParts, gpu.MinPartSubtrees) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 
-		s.args.base = uint32(part) * s.args.count
+		s.args.base = part.Base
+		s.args.count = part.Count
 
 		if rc := s.launch(s.subtree, s.args.count, &s.args.subtree[0]); rc != cuSuccess {
 			return fmt.Errorf("the subtree kernel failed to launch: %w",
@@ -623,11 +584,14 @@ func (s *session) launchSubtrees(ctx context.Context, subtrees uint64) error {
 
 // launchReduce hashes every level into the one above it and waits for all of them. The
 // launches queue up on the device in order, so one wait at the end is enough.
-func (s *session) launchReduce(subtrees uint64, offsets []uint64) error {
-	for k := range len(offsets) - 1 {
-		s.args.in = s.nodes + offsets[k]*nodeSize
-		s.args.out = s.nodes + offsets[k+1]*nodeSize
-		s.args.pairs = uint32(subtrees >> (k + 1))
+func (s *session) launchReduce(layout gpu.Layout) error {
+	for k := range layout.Top() {
+		in, _ := layout.Level(k)
+		out, pairs := layout.Level(k + 1)
+
+		s.args.in = s.nodes + in*nodeSize
+		s.args.out = s.nodes + out*nodeSize
+		s.args.pairs = uint32(pairs)
 
 		if rc := s.launch(s.reduce, s.args.pairs, &s.args.reduce[0]); rc != cuSuccess {
 			// Let the launches before this one finish: the buffer they write to may be
@@ -657,19 +621,21 @@ func (s *session) launch(function uintptr, count uint32, params *unsafe.Pointer)
 	return rc
 }
 
-// readNode reads the node at index of the node buffer. The device holds a node as 4
-// lanes; its bytes are the lanes in little-endian order.
-func (s *session) readNode(index uint64) ([32]byte, error) {
-	var node [32]byte
+// readNodes reads count nodes from the node at offset of the node buffer on. The device
+// holds a node as 5 lanes; its bytes are the lanes in little-endian order.
+func (s *session) readNodes(offset, count uint64) (*gpu.TreeResult, error) {
+	lanes := make([]uint64, count*gpu.NodeLanes)
 
-	rc := s.drv.cuMemcpyDtoH(&s.lanes[0], s.nodes+index*nodeSize, nodeSize)
+	rc := s.drv.cuMemcpyDtoH(&lanes[0], s.nodes+offset*nodeSize, uintptr(count*nodeSize))
 	if rc != cuSuccess {
-		return node, s.drv.wrap("cuMemcpyDtoH_v2", rc)
+		return nil, s.drv.wrap("cuMemcpyDtoH_v2", rc)
 	}
 
-	for i, lane := range s.lanes {
-		binary.LittleEndian.PutUint64(node[8*i:], lane)
+	result := &gpu.TreeResult{Nodes: make([]gpu.Node, count)}
+
+	for i := range result.Nodes {
+		result.Nodes[i] = gpu.NodeFromLanes(lanes[i*gpu.NodeLanes:])
 	}
 
-	return node, nil
+	return result, nil
 }

@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"golang.org/x/crypto/sha3"
 
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu"
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu/gputest"
@@ -52,17 +51,102 @@ func shaderInterleave(v uint64) (even, odd uint32) {
 	return even, odd
 }
 
-// shaderNode is a node as the shader writes it into its output buffer: the 4
-// little-endian lanes of the digest, each as its even and its odd word.
-func shaderNode(node [32]byte) []uint32 {
+// shaderNode is a node as the shader writes it into its output buffer: the 5
+// little-endian lanes of the node, each as its even and its odd word.
+func shaderNode(node gpu.Node) []uint32 {
+	var buffer [gpu.NodeBufferSize]byte
+
+	copy(buffer[:], node[:])
+
 	words := make([]uint32, 0, nodeLanes)
 
-	for lane := range 4 {
-		even, odd := shaderInterleave(binary.LittleEndian.Uint64(node[8*lane:]))
+	for lane := range gpu.NodeLanes {
+		even, odd := shaderInterleave(binary.LittleEndian.Uint64(buffer[8*lane:]))
 		words = append(words, even, odd)
 	}
 
 	return words
+}
+
+// shaderBlock is the state the shader absorbs before keccak_f: e and o of the 17 lanes
+// of the rate, with the last padding bit of the block set as the shader sets it.
+type shaderBlock struct {
+	e, o [17]uint32
+}
+
+// bytes returns the 136 bytes of the block.
+func (b *shaderBlock) bytes() []byte {
+	out := make([]byte, 0, 136)
+
+	for k := range b.e {
+		out = binary.LittleEndian.AppendUint64(out, deinterleave(b.e[k], b.o[k]))
+	}
+
+	return out
+}
+
+// shakeBlock is the one block SHAKE256 absorbs for a message shorter than its rate.
+func shakeBlock(message []byte) []byte {
+	block := make([]byte, 136)
+
+	copy(block, message)
+	block[len(message)] ^= 0x1f
+	block[135] ^= 0x80
+
+	return block
+}
+
+// shaderLeafBlock is what leaf() of vrf.metal absorbs.
+func shaderLeafBlock(se, so [9]uint32, index uint64) *shaderBlock {
+	var b shaderBlock
+
+	b.e[0], b.o[0] = 0xa9baface, 0x10023111
+
+	for k := range 4 {
+		b.e[1+k] = se[2*k] | se[2*k+1]<<16
+		b.o[1+k] = so[2*k] | so[2*k+1]<<16
+	}
+
+	ie, io := shaderInterleave(index)
+	b.e[5], b.o[5] = se[8]|ie<<16, so[8]|io<<16
+	b.e[6], b.o[6] = ie>>16|0x00070000, io>>16|0x00030000
+	b.o[16] = 0x80000000
+
+	return &b
+}
+
+// shaderPairBlock is what pair() of vrf.metal absorbs.
+func shaderPairBlock(l, r []uint32) *shaderBlock {
+	var b shaderBlock
+
+	for k := range 4 {
+		b.e[k], b.o[k] = l[2*k], l[2*k+1]
+	}
+
+	b.e[4], b.o[4] = l[8]|r[0]<<16, l[9]|r[1]<<16
+
+	for k := range 4 {
+		b.e[5+k] = r[2*k]>>16 | r[2*k+2]<<16
+		b.o[5+k] = r[2*k+1]>>16 | r[2*k+3]<<16
+	}
+
+	b.e[9], b.o[9] = 0x7, 0x3
+	b.o[16] = 0x80000000
+
+	return &b
+}
+
+// shaderSecretWords reads the 9 words of a secret from pos of a squeezed block the way
+// subtree() of vrf.metal does. The secret must not cross the end of the block.
+func shaderSecretWords(b *shaderBlock, pos uint32) (se, so [9]uint32) {
+	for k := range 9 {
+		shift := 16 * (pos & 1)
+		se[k] = b.e[pos>>1] >> shift & 0xffff
+		so[k] = b.o[pos>>1] >> shift & 0xffff
+		pos++
+	}
+
+	return se, so
 }
 
 func TestInterleaveFixed(t *testing.T) {
@@ -171,9 +255,9 @@ func TestPrefixToLanes(t *testing.T) {
 }
 
 // The input the shader gets for a seed is the block vrf.KernelPrefix builds, and what
-// the shader's leaf() does with it gives the block of every other leaf: it loads
-// e[k] = sl[2k], o[k] = sl[2k+1], XORs il(index << 16) into lane 5 and
-// il(index >> 48) into lane 6, and sets the last padding bit of the 136-byte block.
+// the shader's subtree() does with it gives the block of every other secret batch: it
+// loads e[k] = sl[2k], o[k] = sl[2k+1], XORs il(batch << 16) into lane 5 and
+// il(batch >> 48) into lane 6, and sets the last padding bit of the 136-byte block.
 func TestPrefixToLanesKernelContract(t *testing.T) {
 	seed := lanesSeed(t)
 	lanes := prefixToLanes(vrf.KernelPrefix(seed))
@@ -185,54 +269,105 @@ func TestPrefixToLanesKernelContract(t *testing.T) {
 
 	require.Equal(t, vrf.KernelPrefix(seed), block)
 
-	indexes := []uint64{0, 1, 2, 0xFFFF, 0x10000, 1<<31 - 1, 1 << 47, 1 << 48,
+	batches := []uint64{0, 1, 2, 0xFFFF, 0x10000, 1<<22 - 1, 1 << 47, 1 << 48,
 		0x0123456789ABCDEF, 0xFFFFFFFFFFFFFFFF}
 
-	for _, index := range indexes {
-		even := make([]uint32, 7)
-		odd := make([]uint32, 7)
+	for _, batch := range batches {
+		var b shaderBlock
 
 		for k := range 7 {
-			even[k], odd[k] = lanes[2*k], lanes[2*k+1]
+			b.e[k], b.o[k] = lanes[2*k], lanes[2*k+1]
 		}
 
-		indexEven, indexOdd := shaderInterleave(index << 16)
-		even[5] ^= indexEven
-		odd[5] ^= indexOdd
+		batchEven, batchOdd := shaderInterleave(batch << 16)
+		b.e[5] ^= batchEven
+		b.o[5] ^= batchOdd
 
-		indexEven, indexOdd = shaderInterleave(index >> 48)
-		even[6] ^= indexEven
-		odd[6] ^= indexOdd
+		batchEven, batchOdd = shaderInterleave(batch >> 48)
+		b.e[6] ^= batchEven
+		b.o[6] ^= batchOdd
+		b.o[16] = 0x80000000
 
-		// The absorbed block: "VRF_SECRET" | seed | le64(index) | 0x01 | zeros.
-		var absorbed [56]byte
-		for k := range 7 {
-			binary.LittleEndian.PutUint64(absorbed[8*k:], deinterleave(even[k], odd[k]))
+		// The absorbed block: "VRF_SECRET" | seed | le64(batch), padded.
+		message := append([]byte("VRF_SECRET"), seed[:]...)
+		message = binary.LittleEndian.AppendUint64(message, batch)
+
+		require.Equal(t, shakeBlock(message), b.bytes(), "batch %d", batch)
+	}
+}
+
+// The secrets of a batch are read from the squeezed stream in 32-bit words, each of
+// which is 16 bits of e and 16 bits of o of its lane. leaf() packs the words of a
+// secret, the index of the leaf and the padding into the block SHAKE256 absorbs for
+// "VRF_LEAF" | secret | le64(index).
+func TestShaderLeafBlock(t *testing.T) {
+	random := lanesRandom()
+
+	// A squeezed block: 34 words of the stream.
+	var squeezed shaderBlock
+
+	stream := make([]byte, 0, 136)
+
+	for k := range squeezed.e {
+		lane := random.Uint64()
+		squeezed.e[k], squeezed.o[k] = shaderInterleave(lane)
+		stream = binary.LittleEndian.AppendUint64(stream, lane)
+	}
+
+	indexes := []uint64{0, 1, 1023, 1024, 1<<32 - 1, 0x89ABCDEF, 0x0123456789ABCDEF}
+
+	for pos := uint32(0); pos+9 <= 34; pos++ {
+		se, so := shaderSecretWords(&squeezed, pos)
+		secret := stream[4*pos : 4*pos+36]
+
+		for _, index := range indexes {
+			message := append([]byte("VRF_LEAF"), secret...)
+			message = binary.LittleEndian.AppendUint64(message, index)
+
+			require.Equal(t, shakeBlock(message), shaderLeafBlock(se, so, index).bytes(),
+				"position %d index %d", pos, index)
+		}
+	}
+}
+
+// pair() packs two nodes, 10 words each, into the block SHAKE256 absorbs for l | r.
+func TestShaderPairBlock(t *testing.T) {
+	seed := lanesSeed(t)
+	secret := vrf.Secret(seed, 7)
+
+	nodes := make([]gpu.Node, 0, 10)
+	nodes = append(nodes, gpu.Node{}, secret, vrf.Leaf(secret, 7), vrf.Surrogate(seed, 3, 9))
+
+	random := lanesRandom()
+
+	for range 6 {
+		var node gpu.Node
+		for i := range node {
+			node[i] = byte(random.Uint32())
 		}
 
-		message := absorbed[:len("VRF_SECRET")+32+8]
-		require.Equal(t, "VRF_SECRET", string(message[:10]))
-		require.Equal(t, seed[:], message[10:42])
-		require.Equal(t, index, binary.LittleEndian.Uint64(message[42:]))
-		require.Equal(t, []byte{0x01, 0, 0, 0, 0, 0}, absorbed[len(message):])
+		nodes = append(nodes, node)
+	}
 
-		hasher := sha3.NewLegacyKeccak256()
-		_, err := hasher.Write(message)
-		require.NoError(t, err)
+	for _, left := range nodes {
+		for _, right := range nodes {
+			message := append(append([]byte{}, left[:]...), right[:]...)
 
-		require.Equal(t, vrf.Secret(seed, index), [32]byte(hasher.Sum(nil)), "index %d", index)
+			require.Equal(t, shakeBlock(message),
+				shaderPairBlock(shaderNode(left), shaderNode(right)).bytes())
+		}
 	}
 }
 
 func TestNodeFromLanes(t *testing.T) {
 	seed := lanesSeed(t)
+	secret := vrf.Secret(seed, 7)
 
-	nodes := make([][32]byte, 0, 16)
-	nodes = append(nodes, [32]byte{}, seed, vrf.Secret(seed, 7),
-		vrf.Leaf(vrf.Secret(seed, 7), 7))
+	nodes := make([]gpu.Node, 0, 16)
+	nodes = append(nodes, gpu.Node{}, secret, vrf.Leaf(secret, 7), vrf.Surrogate(seed, 2, 5))
 
 	for height := range 6 {
-		node, err := vrf.Node(t.Context(), seed, height, 1)
+		node, err := vrf.Subtree(seed, height, 1)
 		require.NoError(t, err)
 
 		nodes = append(nodes, node)
@@ -241,7 +376,7 @@ func TestNodeFromLanes(t *testing.T) {
 	random := lanesRandom()
 
 	for range 6 {
-		var node [32]byte
+		var node gpu.Node
 		for i := range node {
 			node[i] = byte(random.Uint32())
 		}
@@ -255,72 +390,62 @@ func TestNodeFromLanes(t *testing.T) {
 		require.Len(t, words, nodeLanes)
 		require.Equal(t, node, nodeFromLanes(words))
 
+		// The last lane of a node holds 4 bytes: the high halves of its words are 0.
+		require.Zero(t, words[8]>>16)
+		require.Zero(t, words[9]>>16)
+
 		// Words after the node are not part of it.
 		require.Equal(t, node, nodeFromLanes(append(words, 0xFFFFFFFF, 0xFFFFFFFF)))
-
-		// The inverse, written out: every lane of the node is one pair of words.
-		for lane := range 4 {
-			require.Equal(t, binary.LittleEndian.Uint64(node[8*lane:]),
-				deinterleave(words[2*lane], words[2*lane+1]))
-		}
 	}
 
-	// Byte 0 of the node is in the low bits of the first pair of words.
-	first := nodeFromLanes([]uint32{0b0001, 0b0010, 0, 0, 0, 0, 0, 1 << 31})
-	want := [32]byte{}
+	// Byte 0 of the node is in the low bits of the first pair of words, byte 35 in bits
+	// 8 to 15 of the last pair.
+	first := nodeFromLanes([]uint32{0b0001, 0b0010, 0, 0, 0, 0, 0, 0, 0, 1 << 15})
+	want := gpu.Node{}
 	want[0] = 0b00001001
-	want[31] = 0x80
+	want[35] = 0x80
 	require.Equal(t, want, first)
 }
 
-// The launcher returns the root of the first subtree, node 1 of every level above the
-// subtrees and the root of the tree, each as the shader stores it. Built here from
-// the nodes of the reference worker, the conversion must give the reference result.
+// The launcher returns the nodes of a job in order, each as the shader stores it. Built
+// here from the nodes of the reference worker, the conversion must give the reference
+// result.
 func TestResultFromLanes(t *testing.T) {
 	seed := lanesSeed(t)
 
 	tests := []struct {
-		name          string
-		depth         int
-		subtreeHeight int
+		name   string
+		height int
+		first  uint64
+		count  int
 	}{
-		{name: "no level above the subtree", depth: 4, subtreeHeight: 4},
-		{name: "one level", depth: 5, subtreeHeight: 4},
-		{name: "several levels", depth: 9, subtreeHeight: 4},
-		{name: "subtrees of height 1", depth: 6, subtreeHeight: 1},
+		{name: "one subtree", height: 10, first: 3, count: 1},
+		{name: "several subtrees", height: 10, first: 1<<22 - 5, count: 5},
+		{name: "a layer above the subtrees", height: 12, first: 9, count: 3},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			reference := gputest.NewReferenceWorker(
-				gpu.Info{Backend: gpu.BackendMetal}, test.subtreeHeight)
+				gpu.Info{Backend: gpu.BackendMetal}, gpu.MinSubtreeHeight)
 
-			want, err := reference.HashTree(t.Context(),
-				gpu.TreeJob{Prefix: vrf.KernelPrefix(seed), Depth: test.depth})
+			want, err := reference.HashTree(t.Context(), gpu.TreeJob{
+				Prefix: vrf.KernelPrefix(seed),
+				Height: test.height,
+				First:  test.first,
+				Count:  test.count,
+			})
 			require.NoError(t, err)
 
-			top := test.depth - test.subtreeHeight
-			require.Len(t, want.Siblings, top)
+			words := make([]uint32, 0, nodeLanes*test.count)
 
-			words := make([]uint32, 0, nodeLanes*(top+2))
-			words = append(words, shaderNode(want.FirstSubtree)...)
-
-			for _, sibling := range want.Siblings {
-				words = append(words, shaderNode(sibling)...)
+			for _, node := range want.Nodes {
+				words = append(words, shaderNode(node)...)
 			}
 
-			words = append(words, shaderNode(want.Root)...)
-
-			got, err := resultFromLanes(words, top)
+			got, err := resultFromLanes(words, test.count)
 			require.NoError(t, err)
 			require.Equal(t, want, got)
-
-			// The result is what the device hasher accepts: the first subtree is the
-			// CPU's, and the root follows from it and the siblings.
-			state, err := vrf.ComputeState(t.Context(), seed, test.depth)
-			require.NoError(t, err)
-			require.Equal(t, state.Root, got.Root)
-			require.Equal(t, state.Siblings[test.subtreeHeight:], append([][32]byte{}, got.Siblings...))
 		})
 	}
 }
@@ -329,18 +454,18 @@ func TestResultFromLanesLength(t *testing.T) {
 	tests := []struct {
 		name  string
 		words int
-		top   int
+		count int
 		want  string
 	}{
-		{name: "too short", words: 16, top: 1, want: "metal returned 16 words for 1 levels, want 24"},
-		{name: "too long", words: 32, top: 1, want: "metal returned 32 words for 1 levels, want 24"},
-		{name: "empty", words: 0, top: 0, want: "metal returned 0 words for 0 levels, want 16"},
-		{name: "negative levels", words: 8, top: -1, want: "metal returned 8 words for -1 levels, want 8"},
+		{name: "too short", words: 10, count: 2, want: "metal returned 10 words for 2 nodes, want 20"},
+		{name: "too long", words: 30, count: 2, want: "metal returned 30 words for 2 nodes, want 20"},
+		{name: "no nodes", words: 0, count: 0, want: "metal returned 0 words for 0 nodes, want 0"},
+		{name: "negative count", words: 10, count: -1, want: "metal returned 10 words for -1 nodes, want -10"},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			result, err := resultFromLanes(make([]uint32, test.words), test.top)
+			result, err := resultFromLanes(make([]uint32, test.words), test.count)
 			require.EqualError(t, err, test.want)
 			require.Nil(t, result)
 		})

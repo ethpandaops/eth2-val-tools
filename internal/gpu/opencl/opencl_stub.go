@@ -13,9 +13,9 @@ import (
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu"
 )
 
-// DefaultSubtreeHeight is the subtree height of a worker opened without one: a 512 MiB
-// tree buffer at depth 31.
-const DefaultSubtreeHeight = 8
+// DefaultSubtreeHeight is the subtree height of a worker opened without one: a 318 MiB
+// tree buffer for the key over all slots.
+const DefaultSubtreeHeight = 10
 
 // Environment variables of the backend.
 const (

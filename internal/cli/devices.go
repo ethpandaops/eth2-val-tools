@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -11,14 +13,15 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/vrf"
 )
 
-const (
-	// selftestDepth is the depth of the tree --selftest hashes: deep enough to run
-	// the subtree and the reduce kernels of every backend, and hashed in no time.
-	selftestDepth = 14
+// selftestSlots is the range of slots of the VRF key --selftest hashes: large enough to
+// run the subtree and the reduce kernels of every backend, and hashed in no time.
+var selftestSlots = pq.Range{First: 0, Last: 1 << 20}
 
+const (
 	// noGPUFound is what the devices command prints when it lists no device.
 	noGPUFound = "no gpu found, the cpu is used"
 
@@ -36,13 +39,13 @@ type devicesOptions struct {
 }
 
 // newDevicesCmd creates the devices command, which lists the GPUs pq-keys can hash
-// VRF trees on and the backends that cannot be used. registry provides the GPUs.
+// VRF keys on and the backends that cannot be used. registry provides the GPUs.
 func newDevicesCmd(log logrus.FieldLogger, registry func() gpu.Registry) *cobra.Command {
 	var opts devicesOptions
 
 	cmd := &cobra.Command{
 		Use: "devices",
-		Short: "List the GPUs pq-keys can hash VRF trees on, by the names its --gpu flag " +
+		Short: "List the GPUs pq-keys can hash VRF keys on, by the names its --gpu flag " +
 			"takes, and the GPU backends that cannot be used.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -52,7 +55,7 @@ func newDevicesCmd(log logrus.FieldLogger, registry func() gpu.Registry) *cobra.
 	}
 
 	cmd.Flags().BoolVar(&opts.selftest, "selftest", false,
-		"Open every GPU and hash a small VRF tree on it, which is checked against the cpu.")
+		"Open every GPU and hash a small VRF key on it, which is checked against the cpu.")
 
 	return cmd
 }
@@ -207,14 +210,13 @@ func memoryText(info gpu.Info) string {
 	return fmt.Sprintf("%d MiB", info.Memory/mebibyte)
 }
 
-// selftest is the tree the selftest hashes on every device, and its root as the CPU
-// hashes it.
+// selftest is the VRF key the selftest hashes on every device, as the CPU hashes it.
 type selftest struct {
 	seed [32]byte
-	root [32]byte
+	key  vrf.Key
 }
 
-// newSelftest hashes the selftest tree on the CPU.
+// newSelftest hashes the selftest key on the CPU.
 func newSelftest(ctx context.Context) (*selftest, error) {
 	test := &selftest{}
 
@@ -223,19 +225,20 @@ func newSelftest(ctx context.Context) (*selftest, error) {
 		test.seed[i] = byte(i + 1)
 	}
 
-	state, err := vrf.ComputeState(ctx, test.seed, selftestDepth)
+	key, err := vrf.ComputeKey(ctx, test.seed, selftestSlots)
 	if err != nil {
 		return nil, err
 	}
 
-	test.root = state.Root
+	test.key = key
 
 	return test, nil
 }
 
-// run opens device with the defaults of its backend, hashes the selftest tree on it
-// and closes it. The device hasher verifies the first subtree and the path to the
-// root against the CPU; on top of that the root must be the one the CPU hashed.
+// run opens device with the defaults of its backend, hashes the selftest key on it
+// and closes it. The device hasher verifies three nodes of the device against the
+// CPU; on top of that the root and every node of the cache must be those the CPU
+// hashed.
 func (s *selftest) run(ctx context.Context, log logrus.FieldLogger, device gpu.Device) (err error) {
 	worker, err := device.Open(ctx, log, gpu.Options{})
 	if err != nil {
@@ -250,13 +253,17 @@ func (s *selftest) run(ctx context.Context, log logrus.FieldLogger, device gpu.D
 		}
 	}()
 
-	state, err := hasher.TreeState(ctx, s.seed, selftestDepth)
+	key, err := hasher.Key(ctx, s.seed, selftestSlots)
 	if err != nil {
 		return err
 	}
 
-	if state.Root != s.root {
-		return fmt.Errorf("gpu hashed the tree to %x, cpu to %x", state.Root, s.root)
+	if key.Root != s.key.Root {
+		return fmt.Errorf("gpu hashed the key to the root %x, cpu to %x", key.Root, s.key.Root)
+	}
+
+	if !bytes.Equal(key.Cache, s.key.Cache) {
+		return errors.New("gpu hashed other nodes of the cached layer than the cpu")
 	}
 
 	return nil

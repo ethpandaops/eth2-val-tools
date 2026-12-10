@@ -128,7 +128,15 @@ int pqvrf_metal_new(int index, const char *source, void **handle, char *err, int
     }
 }
 
-int pqvrf_metal_run(void *handle, const uint32_t *lanes, int depth, int subtree_height, uint32_t *out, char *err, int err_len) {
+/* The size of a node in the tree buffer: 10 words. */
+#define PQVRF_NODE_BYTES 40
+/* The highest number of dispatches the subtrees of one job are split into, and the
+ * smallest number of subtrees worth a dispatch of their own (gpu.MinPartSubtrees): a
+ * dispatch takes at least as long as one thread needs for its subtree. */
+#define PQVRF_SUBTREE_PARTS 16
+#define PQVRF_MIN_PART_SUBTREES 16384
+
+int pqvrf_metal_run(void *handle, const uint32_t *lanes, uint32_t first_subtree, uint64_t count, int top, uint32_t *out, char *err, int err_len) {
     @autoreleasepool {
         if (handle == NULL) {
             return fail(err, err_len, @"no metal worker");
@@ -140,13 +148,20 @@ int pqvrf_metal_run(void *handle, const uint32_t *lanes, int depth, int subtree_
         id<MTLCommandQueue> queue = worker.queue;
         id<MTLBuffer> laneBuffer = worker.laneBuffer;
 
-        int top = depth - subtree_height;
         /* The shader addresses the subtrees with 32 bits. */
-        if (top < 0 || top > 32) {
-            return fail(err, err_len, [NSString stringWithFormat:@"invalid tree depth %d for subtree height %d", depth, subtree_height]);
+        if (top < 0 || top > 22 || count == 0 || (count << top) > ((uint64_t)1 << 32)) {
+            return fail(err, err_len, [NSString stringWithFormat:@"invalid job: %llu nodes, %d levels above the subtrees", (unsigned long long)count, top]);
         }
-        NSUInteger subtrees = (NSUInteger)1 << top;
-        NSUInteger length = 2 * subtrees * 32;
+        NSUInteger subtrees = (NSUInteger)count << top;
+
+        /* Level k has subtrees >> k nodes and starts at node offsets[k]. */
+        NSUInteger offsets[32];
+        NSUInteger total = 0;
+        for (int k = 0; k <= top; k++) {
+            offsets[k] = total;
+            total += subtrees >> k;
+        }
+        NSUInteger length = total * PQVRF_NODE_BYTES;
         if (worker.nodes == nil || worker.nodesLength != length) {
             if (length > device.maxBufferLength) {
                 return fail(err, err_len, [NSString stringWithFormat:@"the tree buffer needs %llu MiB, the device allows %llu MiB per buffer: raise the subtree height (--gpu-subtree-height)",
@@ -155,43 +170,40 @@ int pqvrf_metal_run(void *handle, const uint32_t *lanes, int depth, int subtree_
             worker.nodes = [device newBufferWithLength:length options:MTLResourceStorageModeShared];
             worker.nodesLength = length;
             if (worker.nodes == nil) {
+                worker.nodesLength = 0;
                 return fail(err, err_len, @"could not allocate the tree buffer");
             }
         }
         id<MTLBuffer> nodes = worker.nodes;
         memcpy(laneBuffer.contents, lanes, 14 * 4);
 
-        NSUInteger offsets[64];
-        NSUInteger offset = 0;
-        for (int k = 0; k <= top; k++) {
-            offsets[k] = offset;
-            offset += subtrees >> k;
-        }
-
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         if (commands == nil) {
             return fail(err, err_len, @"could not create the command buffer");
         }
-        NSUInteger parts = subtrees >= 8 ? 8 : 1;
-        NSUInteger per = subtrees / parts;
-        for (NSUInteger part = 0; part < parts; part++) {
+        NSUInteger parts = MIN((NSUInteger)PQVRF_SUBTREE_PARTS, MAX((NSUInteger)1, subtrees / PQVRF_MIN_PART_SUBTREES));
+        NSUInteger per = (subtrees + parts - 1) / parts;
+        for (NSUInteger done = 0; done < subtrees; done += per) {
+            NSUInteger n = MIN(per, subtrees - done);
             id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
             [encoder setComputePipelineState:subtreePipeline];
             [encoder setBuffer:laneBuffer offset:0 atIndex:0];
             [encoder setBuffer:nodes offset:0 atIndex:1];
-            uint32_t base = (uint32_t)(part * per);
+            uint32_t base = (uint32_t)done;
             [encoder setBytes:&base length:4 atIndex:2];
-            NSUInteger group = MIN(MIN((NSUInteger)256, subtreePipeline.maxTotalThreadsPerThreadgroup), per);
-            [encoder dispatchThreads:MTLSizeMake(per, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+            [encoder setBytes:&first_subtree length:4 atIndex:3];
+            NSUInteger group = MIN(MIN((NSUInteger)256, subtreePipeline.maxTotalThreadsPerThreadgroup), n);
+            [encoder dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
             [encoder endEncoding];
         }
         for (int k = 0; k < top; k++) {
             NSUInteger n = subtrees >> (k + 1);
             id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
             [encoder setComputePipelineState:reducePipeline];
-            [encoder setBuffer:nodes offset:offsets[k] * 32 atIndex:0];
-            [encoder setBuffer:nodes offset:offsets[k + 1] * 32 atIndex:1];
-            [encoder dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(MIN((NSUInteger)256, n), 1, 1)];
+            [encoder setBuffer:nodes offset:offsets[k] * PQVRF_NODE_BYTES atIndex:0];
+            [encoder setBuffer:nodes offset:offsets[k + 1] * PQVRF_NODE_BYTES atIndex:1];
+            NSUInteger group = MIN(MIN((NSUInteger)256, reducePipeline.maxTotalThreadsPerThreadgroup), n);
+            [encoder dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
             [encoder endEncoding];
         }
         [commands commit];
@@ -200,12 +212,8 @@ int pqvrf_metal_run(void *handle, const uint32_t *lanes, int depth, int subtree_
             return fail(err, err_len, commands.error.localizedDescription);
         }
 
-        const uint32_t *words = nodes.contents;
-        memcpy(out, words, 32);
-        for (int k = 0; k < top; k++) {
-            memcpy(out + 8 * (k + 1), words + (offsets[k] + 1) * 8, 32);
-        }
-        memcpy(out + 8 * (top + 1), words + offsets[top] * 8, 32);
+        const uint8_t *bytes = nodes.contents;
+        memcpy(out, bytes + offsets[top] * PQVRF_NODE_BYTES, (size_t)count * PQVRF_NODE_BYTES);
         return 0;
     }
 }

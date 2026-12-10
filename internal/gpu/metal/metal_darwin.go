@@ -25,13 +25,10 @@ import (
 )
 
 // DefaultSubtreeHeight is the subtree height of a worker opened without one: a
-// 128 MiB tree buffer at depth 31.
+// 318 MiB tree buffer for the key over all slots.
 const DefaultSubtreeHeight = 10
 
 const (
-	// maxTopLevels is the largest number of levels above the subtrees: the shader
-	// addresses the subtrees with 32 bits.
-	maxTopLevels = 32
 	// nameSize is the size of the buffer a device name is read into.
 	nameSize = 256
 	// errorSize is the size of the buffer the launcher writes its errors into; a
@@ -127,7 +124,7 @@ func (d *device) Open(
 		subtreeHeight = DefaultSubtreeHeight
 	}
 
-	if err := gpu.ValidateSubtreeHeight(subtreeHeight, gpu.MaxSubtreeHeight); err != nil {
+	if err := gpu.ValidateSubtreeHeight(subtreeHeight); err != nil {
 		return nil, err
 	}
 
@@ -185,18 +182,13 @@ func (w *worker) HashTree(ctx context.Context, job gpu.TreeJob) (*gpu.TreeResult
 		return nil, err
 	}
 
-	if err := gpu.ValidateSubtreeHeight(w.subtreeHeight, job.Depth); err != nil {
+	layout, err := gpu.NewLayout(job, w.subtreeHeight)
+	if err != nil {
 		return nil, err
 	}
 
-	top := job.Depth - w.subtreeHeight
-	if top > maxTopLevels {
-		return nil, fmt.Errorf("invalid tree depth %d: metal hashes at most %d levels "+
-			"above subtrees of height %d", job.Depth, maxTopLevels, w.subtreeHeight)
-	}
-
 	lanes := prefixToLanes(job.Prefix)
-	words := make([]uint32, nodeLanes*(top+2))
+	words := make([]uint32, nodeLanes*job.Count)
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -213,13 +205,13 @@ func (w *worker) HashTree(ctx context.Context, job gpu.TreeJob) (*gpu.TreeResult
 	var errMsg [errorSize]C.char
 
 	if C.pqvrf_metal_run(w.handle, (*C.uint32_t)(unsafe.Pointer(&lanes[0])),
-		C.int(job.Depth), C.int(w.subtreeHeight),
+		C.uint32_t(layout.FirstSubtree), C.uint64_t(layout.Count), C.int(layout.Top()),
 		(*C.uint32_t)(unsafe.Pointer(&words[0])), &errMsg[0], C.int(len(errMsg))) != 0 {
-		return nil, fmt.Errorf("%s failed to hash the tree: %s",
+		return nil, fmt.Errorf("%s failed to hash the nodes: %s",
 			w.info.ID(), C.GoString(&errMsg[0]))
 	}
 
-	return resultFromLanes(words, top)
+	return resultFromLanes(words, job.Count)
 }
 
 // Close implements gpu.Worker. It releases the device objects once; further calls
