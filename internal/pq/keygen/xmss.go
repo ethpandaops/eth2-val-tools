@@ -98,14 +98,14 @@ func (s *xmssStage) generate(account uint64) error {
 	if s.caches != nil {
 		var cache []byte
 
-		if pubkey, cache, err = xmss.PublicKeyAndCache(xmssSeed); err != nil {
+		if pubkey, cache, err = xmss.PublicKeyAndCache(xmssSeed, s.cfg.Leaves); err != nil {
 			return err
 		}
 
 		if err := s.caches.Write(account, cache); err != nil {
 			return err
 		}
-	} else if pubkey, err = xmss.PublicKey(xmssSeed); err != nil {
+	} else if pubkey, err = xmss.PublicKey(xmssSeed, s.cfg.Leaves); err != nil {
 		return err
 	}
 
@@ -127,7 +127,7 @@ func (s *xmssStage) generate(account uint64) error {
 // <outDir>/keys/0x<pubkey>/voting-keystore.json. An account that has its keystore
 // file is left alone, so that the keystore and its password stay a pair across runs.
 // The secrets directory must exist.
-func writeKeystore(outDir string, accountSeed, pubkey [pubkeySize]byte, path string) error {
+func writeKeystore(outDir string, accountSeed [32]byte, pubkey [pubkeySize]byte, path string) error {
 	pubHex := "0x" + hex.EncodeToString(pubkey[:])
 	keyDir := filepath.Join(outDir, keysDirName, pubHex)
 	keyPath := filepath.Join(keyDir, keystoreName)

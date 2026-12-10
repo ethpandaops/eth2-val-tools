@@ -1,16 +1,21 @@
 // Package keygen generates the post-quantum keys of a range of ERC-8517 accounts: a
-// leanXMSS public key per account, the VRF tree of every validator, and optionally
+// leanXMSS public key per account, the VRF key of every validator, and optionally
 // leanXMSS tree caches and ERC-8519 keystores.
 //
-// The output is a set of files of fixed-size records indexed by account. A run can be
-// stopped and started again: what is written is kept, and finished VRF trees and
-// existing keystores are not made a second time.
+// The keys are built over a range of leanXMSS leaves and a range of VRF slots, which
+// decide the public keys and the roots: see the xmss package.
+//
+// The output is a set of files of fixed-size records indexed by account, and a
+// parameters file that names the ranges. A run can be stopped and started again with the
+// same ranges: what is written is kept, and finished VRF keys and existing keystores are
+// not made a second time.
 package keygen
 
 import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -18,23 +23,23 @@ import (
 	"slices"
 
 	"github.com/sirupsen/logrus"
-	"golang.org/x/sync/errgroup"
 
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/erc8517"
-	"github.com/ethpandaops/eth2-val-tools/internal/pq/vrf"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq/leanvrf"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/xmss"
 )
 
 // KeyRecordSize is the size of the record of an account in the key file: the leanXMSS
-// public key followed by the VRF root, which is zero for accounts without a VRF tree.
-const KeyRecordSize = 64
+// public key followed by the VRF root, which is zero for accounts without a VRF key.
+const KeyRecordSize = xmss.PublicKeySize + leanvrf.RootSize
 
 const (
 	keyFileDomain = "leanxmss-erc8517-keys"
 
-	keyFileExt   = ".bin"
-	cacheFileExt = ".xmss"
-	vrfFileExt   = ".vrf"
+	keyFileExt    = ".bin"
+	cacheFileExt  = ".xmss"
+	vrfFileExt    = ".vrf"
+	paramsFileExt = ".json"
 
 	keystoreName   = "voting-keystore.json"
 	keysDirName    = "keys"
@@ -42,8 +47,17 @@ const (
 
 	// pubkeySize is the length of a leanXMSS public key and of a VRF root, and with
 	// that the offset of the root in a key record.
-	pubkeySize = 32
+	pubkeySize = xmss.PublicKeySize
 )
+
+// Params is the content of the parameters file, <FileBase>.json: the ranges the keys of
+// the other files were built over. A key is only the same key over the same range.
+type Params struct {
+	// XMSSLeaves is the range of leaves of the leanXMSS keys, as xmss.Range.String.
+	XMSSLeaves string `json:"xmss_leaves"`
+	// VRFSlots is the range of slots of the VRF keys, empty for accounts without one.
+	VRFSlots string `json:"vrf_slots,omitempty"`
+}
 
 // Config says which keys to generate and where to write them.
 type Config struct {
@@ -58,10 +72,12 @@ type Config struct {
 	AccountMax uint64
 	// OutDir is the directory the files are written to.
 	OutDir string
-	// VRF asks for the VRF trees. Only validators have one.
+	// Leaves is the range of leaves the leanXMSS keys are built over.
+	Leaves xmss.Range
+	// VRF asks for the VRF keys. Only validators have one.
 	VRF bool
-	// VRFDepth is the depth of the VRF trees; 0 selects vrf.TreeDepth.
-	VRFDepth int
+	// VRFSlots is the range of slots the VRF keys are built over.
+	VRFSlots xmss.Range
 	// Keystores asks for an ERC-8519 keystore and a password file per account.
 	Keystores bool
 	// XMSSCache asks for the file of leanXMSS tree caches.
@@ -84,16 +100,14 @@ type Generator interface {
 }
 
 type generator struct {
-	log     logrus.FieldLogger
-	cfg     Config
-	hashers []vrf.Hasher
+	log logrus.FieldLogger
+	cfg Config
 }
 
 var _ Generator = (*generator)(nil)
 
-// New validates cfg. hashers hash the VRF trees, one worker goroutine each; when
-// empty and VRF trees are wanted, a CPU hasher is used. The generator closes none of them.
-func New(log logrus.FieldLogger, cfg Config, hashers []vrf.Hasher) (Generator, error) {
+// New validates cfg.
+func New(log logrus.FieldLogger, cfg Config) (Generator, error) {
 	if !xmss.Supported {
 		return nil, xmss.ErrUnsupported
 	}
@@ -103,14 +117,9 @@ func New(log logrus.FieldLogger, cfg Config, hashers []vrf.Hasher) (Generator, e
 		return nil, err
 	}
 
-	if slices.Contains(hashers, nil) {
-		return nil, errors.New("a VRF hasher is nil")
-	}
-
 	return &generator{
-		log:     log.WithField("package", "keygen"),
-		cfg:     cfg,
-		hashers: slices.Clone(hashers),
+		log: log.WithField("package", "keygen"),
+		cfg: cfg,
 	}, nil
 }
 
@@ -124,14 +133,9 @@ func FileBase(seed []byte, chainID uint64, role erc8517.Role) string {
 	return fmt.Sprintf("%s-%d-%s", hex.EncodeToString(h.Sum(nil)[:8]), chainID, role)
 }
 
-// withDefaults returns the config with its zero values replaced by their defaults and
-// with its own copy of the seed.
+// withDefaults returns the config with its own copy of the seed.
 func (c Config) withDefaults() Config {
 	c.Seed = slices.Clone(c.Seed)
-
-	if c.VRFDepth == 0 {
-		c.VRFDepth = vrf.TreeDepth
-	}
 
 	return c
 }
@@ -150,9 +154,14 @@ func (c Config) validate() error {
 		return err
 	}
 
-	if c.VRFDepth < 1 || c.VRFDepth > vrf.TreeDepth {
-		return fmt.Errorf("invalid VRF tree depth %d: must be between 1 and %d",
-			c.VRFDepth, vrf.TreeDepth)
+	if err := c.Leaves.Validate(); err != nil {
+		return fmt.Errorf("invalid leanXMSS leaves: %w", err)
+	}
+
+	if c.withVRF() {
+		if err := c.VRFSlots.Validate(); err != nil {
+			return fmt.Errorf("invalid VRF slots: %w", err)
+		}
 	}
 
 	if c.OutDir == "" {
@@ -162,7 +171,18 @@ func (c Config) validate() error {
 	return nil
 }
 
-// withVRF reports whether the accounts of the config get a VRF tree.
+// params is the content of the parameters file of the config.
+func (c Config) params() Params {
+	p := Params{XMSSLeaves: c.Leaves.String()}
+
+	if c.withVRF() {
+		p.VRFSlots = c.VRFSlots.String()
+	}
+
+	return p
+}
+
+// withVRF reports whether the accounts of the config get a VRF key.
 func (c Config) withVRF() bool {
 	return c.VRF && c.Role == erc8517.RoleValidator
 }
@@ -184,6 +204,10 @@ func (g *generator) Run(ctx context.Context) (res *Result, err error) {
 		}
 	}
 
+	if err := writeParams(base+paramsFileExt, cfg.params()); err != nil {
+		return nil, err
+	}
+
 	keys, err := openRecordFile(base+keyFileExt, KeyRecordSize)
 	if err != nil {
 		return nil, err
@@ -193,7 +217,12 @@ func (g *generator) Run(ctx context.Context) (res *Result, err error) {
 	keyStage := &xmssStage{log: g.log, cfg: cfg, keys: keys}
 
 	if cfg.XMSSCache {
-		keyStage.caches, err = openRecordFile(base+cacheFileExt, xmss.CacheSize)
+		cacheSize, err := xmss.CacheSize(cfg.Leaves)
+		if err != nil {
+			return nil, fmt.Errorf("failed to size the leanXMSS tree caches: %w", err)
+		}
+
+		keyStage.caches, err = openRecordFile(base+cacheFileExt, cacheSize)
 		if err != nil {
 			return nil, err
 		}
@@ -203,29 +232,28 @@ func (g *generator) Run(ctx context.Context) (res *Result, err error) {
 	var treeStage *vrfStage
 
 	if cfg.withVRF() {
-		states, err := openRecordFile(base+vrfFileExt, vrf.StateRecordSize(cfg.VRFDepth))
+		cacheSize, err := leanvrf.CacheSize(cfg.VRFSlots)
+		if err != nil {
+			return nil, fmt.Errorf("failed to size the VRF caches: %w", err)
+		}
+
+		states, err := openRecordFile(base+vrfFileExt, leanvrf.RootSize+cacheSize)
 		if err != nil {
 			return nil, err
 		}
 		defer closeFile(states)
 
-		hashers := g.hashers
-		if len(hashers) == 0 {
-			cpu := vrf.NewCPUHasher()
-			defer func() {
-				if closeErr := cpu.Close(); closeErr != nil {
-					g.log.WithError(closeErr).Warn("failed to close the cpu hasher")
-				}
-			}()
-
-			hashers = []vrf.Hasher{cpu}
-		}
-
-		treeStage = &vrfStage{log: g.log, cfg: cfg, hashers: hashers, keys: keys, states: states}
+		treeStage = &vrfStage{log: g.log, cfg: cfg, keys: keys, states: states}
 	}
 
-	if err := runStages(ctx, keyStage, treeStage); err != nil {
+	if err := keyStage.run(ctx); err != nil {
 		return nil, err
+	}
+
+	if treeStage != nil {
+		if err := treeStage.run(ctx); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := keys.Grow(cfg.AccountMax); err != nil {
@@ -235,28 +263,36 @@ func (g *generator) Run(ctx context.Context) (res *Result, err error) {
 	return &Result{KeyFile: base + keyFileExt}, nil
 }
 
-// runStages builds the leanXMSS keys and hashes the VRF trees. Hashers that leave the
-// CPU cores idle run next to the key stage; one that saturates them waits for it.
-// treeStage is nil for accounts without a VRF tree.
-func runStages(ctx context.Context, keyStage *xmssStage, treeStage *vrfStage) error {
-	if treeStage == nil {
-		return keyStage.run(ctx)
-	}
-
-	usesCPU := func(h vrf.Hasher) bool { return h.UsesCPU() }
-
-	if slices.ContainsFunc(treeStage.hashers, usesCPU) {
-		if err := keyStage.run(ctx); err != nil {
-			return err
+// writeParams writes the parameters file, or checks the one of an earlier run: keys built
+// over other ranges are other keys, and do not complete its files.
+func writeParams(path string, params Params) error {
+	//nolint:gosec // G304: the path is the output file the caller asked for.
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		data, err = json.Marshal(params)
+		if err != nil {
+			return fmt.Errorf("failed to encode the parameters: %w", err)
 		}
 
-		return treeStage.run(ctx)
+		return os.WriteFile(path, append(data, '\n'), 0o644)
 	}
 
-	g, gctx := errgroup.WithContext(ctx)
+	if err != nil {
+		return err
+	}
 
-	g.Go(func() error { return keyStage.run(gctx) })
-	g.Go(func() error { return treeStage.run(gctx) })
+	var existing Params
 
-	return g.Wait()
+	if err := json.Unmarshal(data, &existing); err != nil {
+		return fmt.Errorf("failed to decode %s: %w", path, err)
+	}
+
+	if existing != params {
+		return fmt.Errorf(
+			"%s has leanXMSS leaves %q and VRF slots %q, this run has %q and %q: "+
+				"keys over other ranges are other keys, use another output directory",
+			path, existing.XMSSLeaves, existing.VRFSlots, params.XMSSLeaves, params.VRFSlots)
+	}
+
+	return nil
 }

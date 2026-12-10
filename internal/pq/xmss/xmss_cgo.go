@@ -11,19 +11,37 @@ import (
 // Supported reports whether this build can derive leanXMSS keys.
 const Supported = true
 
-// The bottom trees kept in a tree cache are those of these two leaves.
-const (
-	cacheLeafA = uint32(1 << 15)
-	cacheLeafB = uint32(1<<15 + 1<<29 + 1<<30)
-)
+// secretKey builds the key of a seed over a range of leaves. The caller closes it.
+func secretKey(seed [32]byte, leaves Range) (*leanpq.XmssSecretKey, error) {
+	if err := leaves.Validate(); err != nil {
+		return nil, err
+	}
 
-// PublicKey returns the leanXMSS public key of an xmss seed.
-func PublicKey(seed [32]byte) ([32]byte, error) {
-	var pubkey [32]byte
+	var (
+		key *leanpq.XmssSecretKey
+		err error
+	)
 
-	key, err := leanpq.XmssSecretKeyFromSeed(seed)
+	if leaves.Full() {
+		key, err = leanpq.XmssSecretKeyFromSeed(seed)
+	} else {
+		key, err = leanpq.XmssSecretKeyFromSeedPruned(seed, leaves.First, leaves.Last)
+	}
+
 	if err != nil {
-		return pubkey, fmt.Errorf("create leanXMSS key: %w", err)
+		return nil, fmt.Errorf("create leanXMSS key over leaves %s: %w", leaves, err)
+	}
+
+	return key, nil
+}
+
+// PublicKey returns the leanXMSS public key of an xmss seed over a range of leaves.
+func PublicKey(seed [32]byte, leaves Range) ([PublicKeySize]byte, error) {
+	var pubkey [PublicKeySize]byte
+
+	key, err := secretKey(seed, leaves)
+	if err != nil {
+		return pubkey, err
 	}
 	defer key.Close()
 
@@ -34,12 +52,12 @@ func PublicKey(seed [32]byte) ([32]byte, error) {
 	return pubkey, nil
 }
 
-// PublicKeyAndCache also returns the tree cache (top tree and the bottom trees of
-// leaves 2^15 and 2^15+2^29+2^30), CacheSize bytes.
-func PublicKeyAndCache(seed [32]byte) (pubkey [32]byte, cache []byte, err error) {
-	key, err := leanpq.XmssSecretKeyFromSeed(seed)
+// PublicKeyAndCache also returns the tree cache of the key: its range and the lowest level
+// of its tree the key stores. Its length depends on the range alone, see CacheSize.
+func PublicKeyAndCache(seed [32]byte, leaves Range) (pubkey [PublicKeySize]byte, cache []byte, err error) {
+	key, err := secretKey(seed, leaves)
 	if err != nil {
-		return pubkey, nil, fmt.Errorf("create leanXMSS key: %w", err)
+		return pubkey, nil, err
 	}
 	defer key.Close()
 
@@ -47,35 +65,62 @@ func PublicKeyAndCache(seed [32]byte) (pubkey [32]byte, cache []byte, err error)
 		return pubkey, nil, fmt.Errorf("leanXMSS public key: %w", err)
 	}
 
-	for _, leaf := range [...]uint32{cacheLeafA, cacheLeafB} {
-		if err := key.Prepare(leaf); err != nil {
-			return pubkey, nil, fmt.Errorf("prepare leanXMSS leaf %d: %w", leaf, err)
-		}
-	}
-
 	if cache, err = key.CacheBytes(); err != nil {
 		return pubkey, nil, fmt.Errorf("leanXMSS tree cache: %w", err)
-	}
-
-	if len(cache) != CacheSize {
-		return pubkey, nil, fmt.Errorf("tree cache of %d bytes, want %d", len(cache), CacheSize)
 	}
 
 	return pubkey, cache, nil
 }
 
-// VerifyCache reports whether cache loads for seed and pubkey.
-func VerifyCache(seed, pubkey [32]byte, cache []byte) error {
-	if len(cache) != CacheSize {
-		return fmt.Errorf("tree cache of %d bytes, want %d", len(cache), CacheSize)
+// CacheSize is the length in bytes of the tree cache of a key over a range of leaves. It
+// builds a key over the range to measure it.
+func CacheSize(leaves Range) (int, error) {
+	_, cache, err := PublicKeyAndCache([32]byte{}, leaves)
+	if err != nil {
+		return 0, err
 	}
 
+	return len(cache), nil
+}
+
+// VerifyCache reports whether cache loads for seed and pubkey.
+func VerifyCache(seed [32]byte, pubkey [PublicKeySize]byte, cache []byte) error {
 	key, err := leanpq.XmssSecretKeyFromCacheBytes(seed, pubkey, cache)
 	if err != nil {
 		return fmt.Errorf("load leanXMSS tree cache: %w", err)
 	}
 
 	key.Close()
+
+	return nil
+}
+
+// Sign signs message at a leaf of the key of seed over a range of leaves. The leaf is in
+// the range. A leaf signs one message only: signing two with it reveals the key.
+func Sign(seed [32]byte, leaves Range, message [MessageSize]byte, leaf uint32) ([SignatureSize]byte, error) {
+	if !leaves.Contains(leaf) {
+		return [SignatureSize]byte{}, fmt.Errorf("leaf %d is not in the leaves %s of the key", leaf, leaves)
+	}
+
+	key, err := secretKey(seed, leaves)
+	if err != nil {
+		return [SignatureSize]byte{}, err
+	}
+	defer key.Close()
+
+	signature, err := key.Sign(message, leaf)
+	if err != nil {
+		return [SignatureSize]byte{}, fmt.Errorf("leanXMSS signature at leaf %d: %w", leaf, err)
+	}
+
+	return signature, nil
+}
+
+// Verify reports whether signature is one of pubkey on message.
+func Verify(pubkey [PublicKeySize]byte, message [MessageSize]byte, signature [SignatureSize]byte) error {
+	if err := leanpq.XmssVerify(pubkey, message, signature); err != nil {
+		return fmt.Errorf("verify leanXMSS signature: %w", err)
+	}
 
 	return nil
 }

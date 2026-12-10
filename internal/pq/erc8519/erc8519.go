@@ -216,7 +216,7 @@ func checksum(decryptionKey, cipherMessage []byte) string {
 // Encrypt builds a keystore from explicit parameters, so that the result is deterministic.
 // The KDF module is scrypt or PBKDF2 with a derived key length of 64 bytes, the IV is 16
 // bytes. Use New for a keystore with a random salt, IV and UUID.
-func Encrypt(accountSeed [32]byte, password []byte, kdf Module, iv []byte, pubkey [32]byte,
+func Encrypt(accountSeed [32]byte, password []byte, kdf Module, iv []byte, pubkey [xmss.PublicKeySize]byte,
 	path string, id uuid.UUID, description string) (*Keystore, error) {
 	if len(iv) != aes.BlockSize {
 		return nil, fmt.Errorf("iv must be %d bytes", aes.BlockSize)
@@ -257,7 +257,7 @@ func Encrypt(accountSeed [32]byte, password []byte, kdf Module, iv []byte, pubke
 
 // New encrypts an account seed with a random salt, a random IV and a random UUID, using
 // PBKDF2. The description is "0x" followed by the public key.
-func New(accountSeed [32]byte, password string, pubkey [32]byte, path string) (*Keystore, error) {
+func New(accountSeed [32]byte, password string, pubkey [xmss.PublicKeySize]byte, path string) (*Keystore, error) {
 	var salt [saltBytes]byte
 
 	if _, err := rand.Read(salt[:]); err != nil {
@@ -282,10 +282,11 @@ func New(accountSeed [32]byte, password string, pubkey [32]byte, path string) (*
 // Decrypt returns the account seed of a keystore file. It fails with ErrInvalidPassword
 // when the password does not match the checksum.
 //
-// In a build with leanXMSS support, Decrypt also derives the public key of the seed and
-// refuses the keystore when it is not the keystore's public key. A build without it
+// In a build with leanXMSS support, Decrypt also derives the public key of the seed over
+// leaves, the range of leaves the key of the keystore was built over, and refuses the
+// keystore when it is not the keystore's public key. A build without it
 // (xmss.Supported == false) skips that check.
-func Decrypt(data []byte, password []byte) ([32]byte, error) {
+func Decrypt(data []byte, password []byte, leaves xmss.Range) ([32]byte, error) {
 	var (
 		accountSeed [32]byte
 		ks          Keystore
@@ -340,22 +341,22 @@ func Decrypt(data []byte, password []byte) ([32]byte, error) {
 		return accountSeed, nil
 	}
 
-	if err := checkPubkey(accountSeed, ks.Pubkey); err != nil {
+	if err := checkPubkey(accountSeed, leaves, ks.Pubkey); err != nil {
 		return [32]byte{}, err
 	}
 
 	return accountSeed, nil
 }
 
-// checkPubkey derives the leanXMSS public key of an account seed and compares it with the
-// public key a keystore names.
-func checkPubkey(accountSeed [32]byte, pubkeyHex string) error {
+// checkPubkey derives the leanXMSS public key of an account seed over a range of leaves
+// and compares it with the public key a keystore names.
+func checkPubkey(accountSeed [32]byte, leaves xmss.Range, pubkeyHex string) error {
 	xmssSeed, err := erc8517.XMSSSeed(accountSeed)
 	if err != nil {
 		return fmt.Errorf("failed to derive the leanXMSS seed: %w", err)
 	}
 
-	pubkey, err := xmss.PublicKey(xmssSeed)
+	pubkey, err := xmss.PublicKey(xmssSeed, leaves)
 	if err != nil {
 		return fmt.Errorf("failed to derive the leanXMSS public key: %w", err)
 	}
