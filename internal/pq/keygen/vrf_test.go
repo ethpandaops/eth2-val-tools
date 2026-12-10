@@ -108,7 +108,7 @@ func TestVRFStage(t *testing.T) {
 		assert.Equal(t, append(root[:], cache...), state, "account %d", account)
 	}
 
-	assert.Equal(t, []string{"VRF key 3/3"}, messages(hook, ""))
+	assert.Equal(t, []string{"VRF key 3/3"}, messages(hook))
 
 	t.Run("resume", func(t *testing.T) {
 		// A state that differs from what the key hashes to shows that the state of a

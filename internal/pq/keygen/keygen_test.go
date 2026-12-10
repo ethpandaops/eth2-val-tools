@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/sirupsen/logrus"
@@ -88,15 +87,13 @@ func mustPubkey(t *testing.T, s string) [xmss.PublicKeySize]byte {
 	return [xmss.PublicKeySize]byte(b)
 }
 
-// messages returns the log lines that start with prefix, in the order they were logged.
-func messages(hook *logrustest.Hook, prefix string) []string {
+// messages returns the log lines in the order they were logged.
+func messages(hook *logrustest.Hook) []string {
 	entries := hook.AllEntries()
 	out := make([]string, 0, len(entries))
 
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Message, prefix) {
-			out = append(out, entry.Message)
-		}
+		out = append(out, entry.Message)
 	}
 
 	return out
@@ -461,7 +458,7 @@ func TestGenerateKeys(t *testing.T) {
 		}
 
 		// The VRF keys are built after the leanXMSS keys.
-		assert.Equal(t, []string{"leanXMSS public key 2/2", "VRF key 2/2"}, messages(hook, ""))
+		assert.Equal(t, []string{"leanXMSS public key 2/2", "VRF key 2/2"}, messages(hook))
 	})
 
 	t.Run("second run", func(t *testing.T) {
@@ -505,7 +502,7 @@ func TestGenerateKeys(t *testing.T) {
 		require.Len(t, cachesAfter, 3*testCacheSize)
 		assert.Equal(t, caches, cachesAfter[:2*testCacheSize])
 
-		assert.Equal(t, []string{"leanXMSS public key 3/3", "VRF key 3/3"}, messages(hook, ""))
+		assert.Equal(t, []string{"leanXMSS public key 3/3", "VRF key 3/3"}, messages(hook))
 	})
 
 	t.Run("other ranges", func(t *testing.T) {
@@ -567,7 +564,7 @@ func TestGenerateKeys(t *testing.T) {
 		assert.NotEqual(t, keys[:36], builderKeys[:36])
 
 		assert.NoDirExists(t, filepath.Join(out, "keys", "0x"+hex.EncodeToString(builderKeys[:36])))
-		assert.Equal(t, []string{"leanXMSS public key 1/1"}, messages(hook, ""))
+		assert.Equal(t, []string{"leanXMSS public key 1/1"}, messages(hook))
 	})
 }
 

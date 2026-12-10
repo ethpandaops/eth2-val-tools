@@ -19,10 +19,10 @@ const (
 
 var testLeaves = Range{First: 0, Last: 15}
 
-func hex32(t *testing.T, s string) [32]byte {
+func seed32(t *testing.T) [32]byte {
 	t.Helper()
 
-	raw, err := hex.DecodeString(s)
+	raw, err := hex.DecodeString(testSeed)
 	require.NoError(t, err)
 	require.Len(t, raw, 32)
 
@@ -34,7 +34,7 @@ func TestSupported(t *testing.T) {
 }
 
 func TestPublicKey(t *testing.T) {
-	seed := hex32(t, testSeed)
+	seed := seed32(t)
 
 	pubkey, err := PublicKey(seed, testLeaves)
 	require.NoError(t, err)
@@ -61,7 +61,7 @@ func TestPublicKey(t *testing.T) {
 }
 
 func TestPublicKeyAndCache(t *testing.T) {
-	seed := hex32(t, testSeed)
+	seed := seed32(t)
 
 	pubkey, cache, err := PublicKeyAndCache(seed, testLeaves)
 	require.NoError(t, err)
@@ -94,7 +94,7 @@ func TestPublicKeyAndCache(t *testing.T) {
 }
 
 func TestVerifyCache(t *testing.T) {
-	seed := hex32(t, testSeed)
+	seed := seed32(t)
 
 	pubkey, cache, err := PublicKeyAndCache(seed, testLeaves)
 	require.NoError(t, err)
@@ -144,7 +144,7 @@ func TestVerifyCache(t *testing.T) {
 }
 
 func TestSignAndVerify(t *testing.T) {
-	seed := hex32(t, testSeed)
+	seed := seed32(t)
 	message := [MessageSize]byte{1, 2, 3}
 
 	pubkey, err := PublicKey(seed, testLeaves)

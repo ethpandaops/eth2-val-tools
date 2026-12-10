@@ -339,7 +339,7 @@ func TestXMSSStage(t *testing.T) {
 	})
 
 	t.Run("log", func(t *testing.T) {
-		assert.Equal(t, []string{"leanXMSS public key 2/2"}, messages(hook, ""))
+		assert.Equal(t, []string{"leanXMSS public key 2/2"}, messages(hook))
 	})
 
 	t.Run("cancelled before the run", func(t *testing.T) {
@@ -382,7 +382,7 @@ func TestXMSSStage(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, secrets)
 
-		assert.Equal(t, []string{"leanXMSS public key 1/1"}, messages(hook, ""))
+		assert.Equal(t, []string{"leanXMSS public key 1/1"}, messages(hook))
 	})
 
 	t.Run("the first error stops the stage", func(t *testing.T) {
