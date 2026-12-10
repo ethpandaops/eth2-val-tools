@@ -348,14 +348,11 @@ Flags:
       --role string           Role of the accounts: validator or builder. Builders register no VRF data. (default "validator")
       --source-max uint       Maximum account index in HD path range (excl.)
       --source-min uint       Minimum account index in HD path range (incl.)
-      --vrf-data-bytes int    Bytes of VRF data in the material of a validator: the first bytes of its VRF root. 32 is EIP-8483, 36 is the whole root. (default 32)
       --vrf-slots string      Slots the VRF keys of validators are built over: first:last, both included, or full. The VRF root of an account depends on the range: use the range of the network. full hashes 2^32 slots per account.
       --xmss-leaves string    Leaves the leanXMSS keys are built over: first:last, both included, or full. The public key of an account depends on the range: use the range of the network. full is the key of the specification and takes hours per account. The proof of possession is signed at leaf 0, which the range contains.
 ```
 
-One JSON object per account is printed: `account`, `path`, `bls_pubkey`, `xmss_pubkey`, `vrf_data` (validators), `pq_data` (the public key, then the VRF data), `signature` and `calldata`, which is `bls_pubkey | pq_data | signature`: the input of the call to the registration contract. It is 2010 bytes for a validator and 1978 for a builder. The call is made from the withdrawal address of the validator, or the execution address of the builder, with the fee the contract asks for.
-
-A VRF root has 36 bytes and EIP-8483 has 32 bytes of VRF data, so `vrf_data` is the first 32 bytes of the root. `--vrf-data-bytes=36` registers the whole root, in a request of 2014 bytes, for contracts that take it.
+One JSON object per account is printed: `account`, `path`, `bls_pubkey`, `xmss_pubkey`, `vrf_data` (validators), `pq_data` (the 36-byte public key, then for a validator the 36-byte VRF root), `signature` and `calldata`, which is `bls_pubkey | pq_data | signature`: the input of the call to the registration contract. It is 2014 bytes for a validator and 1978 for a builder. The call is made from the withdrawal address of the validator, or the execution address of the builder, with the fee the contract asks for.
 
 Example, the first 4 validators of a mnemonic on a devnet:
 ```shell

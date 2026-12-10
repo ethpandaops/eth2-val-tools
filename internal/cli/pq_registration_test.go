@@ -87,33 +87,20 @@ func TestPQRegistrationCommand(t *testing.T) {
 		signature := unhex(t, entry.Signature)
 
 		assert.Equal(t, record[:36], pubkey)
-		assert.Equal(t, record[36:68], vrfData, "the first 32 bytes of the VRF root")
+		assert.Equal(t, record[36:72], vrfData)
 		assert.Equal(t, append(pubkey, vrfData...), unhex(t, entry.PQData))
 		require.Len(t, signature, xmss.SignatureSize)
 
 		calldata := unhex(t, entry.Calldata)
-		require.Len(t, calldata, 2010)
+		require.Len(t, calldata, 2014)
 		assert.Equal(t, blsKey.Pubkey[:], calldata[:48])
-		assert.Equal(t, unhex(t, entry.PQData), calldata[48:116])
-		assert.Equal(t, signature, calldata[116:])
+		assert.Equal(t, unhex(t, entry.PQData), calldata[48:120])
+		assert.Equal(t, signature, calldata[120:])
 
 		message := registration.Message(testChainID, blsKey.Pubkey, [xmss.PublicKeySize]byte(pubkey))
 		require.NoError(t, xmss.Verify(
 			[xmss.PublicKeySize]byte(pubkey), message, [xmss.SignatureSize]byte(signature)))
 	}
-
-	t.Run("whole VRF root", func(t *testing.T) {
-		stdout, stderr, code := runCLI(t.Context(),
-			pqRegistrationArgs("--source-max", "1", "--vrf-data-bytes", "36")...)
-		require.Equal(t, 0, code, stderr)
-
-		entry := parseRegistrations(t, stdout)[0]
-		assert.Equal(t, keys[36:72], unhex(t, entry.VRFData))
-		assert.Len(t, unhex(t, entry.PQData), 72)
-		assert.Len(t, unhex(t, entry.Calldata), 2014)
-		assert.Equal(t, entries[0].XMSSPubkey, entry.XMSSPubkey)
-		assert.Equal(t, entries[0].Signature, entry.Signature)
-	})
 
 	t.Run("json list", func(t *testing.T) {
 		stdout, stderr, code := runCLI(t.Context(),
@@ -230,16 +217,6 @@ func TestPQRegistrationCommandErrors(t *testing.T) {
 			stderr: "--vrf-slots is not set",
 		},
 		{
-			name:   "no VRF data",
-			args:   pqRegistrationArgs("--source-max", "1", "--vrf-data-bytes", "0"),
-			stderr: "bad --vrf-data-bytes 0: must be between 1 and 36",
-		},
-		{
-			name:   "more VRF data than a root",
-			args:   pqRegistrationArgs("--source-max", "1", "--vrf-data-bytes", "37"),
-			stderr: "bad --vrf-data-bytes 37: must be between 1 and 36",
-		},
-		{
 			name: "no mnemonic",
 			args: []string{
 				"pq-registration", "--chain-id", "1", "--xmss-leaves", testXMSSLeaves,
@@ -291,12 +268,11 @@ func TestPQRegistrationFlags(t *testing.T) {
 
 	for _, name := range []string{
 		"mnemonic", "passphrase", "bls-mnemonic", "chain-id", "role", "source-min", "source-max",
-		"xmss-leaves", "vrf-slots", "vrf-data-bytes", "max-parallel", "as-json-list",
+		"xmss-leaves", "vrf-slots", "max-parallel", "as-json-list",
 	} {
 		assert.Contains(t, flags, name)
 	}
 
-	assert.Len(t, flags, 12)
-	assert.Equal(t, "32", flags["vrf-data-bytes"].def)
+	assert.Len(t, flags, 11)
 	assert.Equal(t, "validator", flags["role"].def)
 }

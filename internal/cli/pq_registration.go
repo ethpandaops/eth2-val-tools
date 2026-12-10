@@ -10,27 +10,22 @@ import (
 
 	"github.com/ethpandaops/eth2-val-tools/internal/blskey"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/erc8517"
-	"github.com/ethpandaops/eth2-val-tools/internal/pq/leanvrf"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/registration"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/xmss"
 )
 
-// eip8483VRFDataBytes is the length of the VRF data of a validator in EIP-8483.
-const eip8483VRFDataBytes = 32
-
 // pqRegistrationOptions are the flags of the pq-registration command.
 type pqRegistrationOptions struct {
-	accounts     accountRange
-	mnemonic     string
-	passphrase   string
-	blsMnemonic  string
-	chainID      uint64
-	role         string
-	xmssLeaves   string
-	vrfSlots     string
-	vrfDataBytes int
-	maxParallel  int
-	asJSONList   bool
+	accounts    accountRange
+	mnemonic    string
+	passphrase  string
+	blsMnemonic string
+	chainID     uint64
+	role        string
+	xmssLeaves  string
+	vrfSlots    string
+	maxParallel int
+	asJSONList  bool
 }
 
 // pqRegistrationOutput is one line of pq-registration output. Builders have no VRF data.
@@ -79,10 +74,6 @@ func newPQRegistrationCmd(log logrus.FieldLogger) *cobra.Command {
 	flags.StringVar(&opts.xmssLeaves, xmssLeavesFlag, "",
 		xmssLeavesUsage+" The proof of possession is signed at leaf 0, which the range contains.")
 	flags.StringVar(&opts.vrfSlots, vrfSlotsFlag, "", vrfSlotsUsage)
-	flags.IntVar(&opts.vrfDataBytes, "vrf-data-bytes", eip8483VRFDataBytes,
-		fmt.Sprintf("Bytes of VRF data in the material of a validator: the first bytes of "+
-			"its VRF root. %d is EIP-8483, %d is the whole root.",
-			eip8483VRFDataBytes, leanvrf.RootSize))
 	registerMaxParallel(flags, &opts.maxParallel)
 	flags.BoolVar(&opts.asJSONList, "as-json-list", false, asJSONListUsage)
 
@@ -128,11 +119,6 @@ func runPQRegistration(
 	if role == erc8517.RoleValidator {
 		if slots, err = parseRangeFlag(cmd.Flags(), vrfSlotsFlag, opts.vrfSlots); err != nil {
 			return err
-		}
-
-		if opts.vrfDataBytes < 1 || opts.vrfDataBytes > leanvrf.RootSize {
-			return fmt.Errorf("bad --vrf-data-bytes %d: must be between 1 and %d",
-				opts.vrfDataBytes, leanvrf.RootSize)
 		}
 	}
 
@@ -192,7 +178,7 @@ func (o *pqRegistrationOptions) request(
 	var vrfData []byte
 
 	if seeds.VRF != nil {
-		if vrfData, err = registration.VRFData(*seeds.VRF, slots, o.vrfDataBytes); err != nil {
+		if vrfData, err = registration.VRFData(*seeds.VRF, slots); err != nil {
 			return nil, fmt.Errorf("failed to build the VRF key of account %d: %w", account, err)
 		}
 	}

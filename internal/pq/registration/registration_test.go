@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/ethpandaops/eth2-val-tools/internal/pq/leanvrf"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/xmss"
 )
 
@@ -118,9 +119,9 @@ func TestNew(t *testing.T) {
 
 	leaves := xmss.Range{First: 0, Last: 15}
 
-	vrfData, err := VRFData([32]byte{7}, xmss.Range{First: 0, Last: 31}, 32)
+	vrfData, err := VRFData([32]byte{7}, xmss.Range{First: 0, Last: 31})
 	require.NoError(t, err)
-	require.Len(t, vrfData, 32)
+	require.Len(t, vrfData, 36)
 
 	request, err := New(31337, bls, seed, leaves, vrfData)
 	require.NoError(t, err)
@@ -135,10 +136,10 @@ func TestNew(t *testing.T) {
 		"the proof is bound to the chain")
 
 	calldata := request.Calldata()
-	require.Len(t, calldata, 2010, "the validator request of EIP-8483")
+	require.Len(t, calldata, 2014, "the validator request of EIP-8483")
 	assert.Equal(t, bls[:], calldata[:48])
-	assert.Equal(t, request.PQData, calldata[48:116])
-	assert.Equal(t, request.Signature[:], calldata[116:])
+	assert.Equal(t, request.PQData, calldata[48:120])
+	assert.Equal(t, request.Signature[:], calldata[120:])
 
 	builder, err := New(31337, bls, seed, leaves, nil)
 	require.NoError(t, err)
@@ -162,20 +163,14 @@ func TestVRFData(t *testing.T) {
 
 	slots := xmss.Range{First: 0, Last: 31}
 
-	full, err := VRFData([32]byte{7}, slots, 36)
+	root, _, err := leanvrf.RootAndCache([32]byte{7}, slots)
 	require.NoError(t, err)
-	require.Len(t, full, 36)
 
-	short, err := VRFData([32]byte{7}, slots, 32)
+	data, err := VRFData([32]byte{7}, slots)
 	require.NoError(t, err)
-	assert.Equal(t, full[:32], short)
+	assert.Equal(t, root[:], data)
 
-	other, err := VRFData([32]byte{7}, xmss.Range{First: 0, Last: 63}, 36)
+	other, err := VRFData([32]byte{7}, xmss.Range{First: 0, Last: 63})
 	require.NoError(t, err)
-	assert.NotEqual(t, full, other, "the root depends on the range")
-
-	for _, size := range []int{0, -1, 37} {
-		_, err := VRFData([32]byte{7}, slots, size)
-		require.Error(t, err)
-	}
+	assert.NotEqual(t, data, other, "the root depends on the range")
 }

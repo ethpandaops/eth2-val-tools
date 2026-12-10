@@ -118,15 +118,9 @@ func New(
 	return &Request{BLSPubkey: blsPubkey, PQData: pqData, Signature: signature}, nil
 }
 
-// VRFData is the VRF data of a validator request: the first size bytes of the root of
-// the VRF key of vrfSeed over slots. EIP-8483 has 32 bytes of it, a VRF root has
-// leanvrf.RootSize.
-func VRFData(vrfSeed [32]byte, slots xmss.Range, size int) ([]byte, error) {
-	if size < 1 || size > leanvrf.RootSize {
-		return nil, fmt.Errorf("invalid VRF data size %d: must be between 1 and %d",
-			size, leanvrf.RootSize)
-	}
-
+// VRFData is the VRF data of a validator request: the root of the VRF key of vrfSeed
+// over slots.
+func VRFData(vrfSeed [32]byte, slots xmss.Range) ([]byte, error) {
 	root, _, err := leanvrf.RootAndCache(vrfSeed, slots)
 	if err != nil {
 		return nil, err
@@ -136,7 +130,7 @@ func VRFData(vrfSeed [32]byte, slots xmss.Range, size int) ([]byte, error) {
 		return nil, errors.New("the VRF key has a zero root")
 	}
 
-	return root[:size], nil
+	return root[:], nil
 }
 
 func keccak256(data []byte) [32]byte {
