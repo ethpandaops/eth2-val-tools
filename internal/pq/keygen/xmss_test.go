@@ -5,8 +5,10 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -223,6 +225,8 @@ func TestWriteKeystore(t *testing.T) {
 // xmssStageRun is one run of the leanXMSS stage on the files of a directory.
 type xmssStageRun struct {
 	cfg Config
+	// builders hash the keys; without one leanVM builds them.
+	builders []xmss.Builder
 }
 
 func (r xmssStageRun) keyPath() string {
@@ -240,7 +244,7 @@ func (r xmssStageRun) run(ctx context.Context, t *testing.T) (*logrustest.Hook, 
 	require.NoError(t, err)
 
 	log, hook := logrustest.NewNullLogger()
-	stage := &xmssStage{log: log, cfg: r.cfg, keys: keys}
+	stage := &xmssStage{log: log, cfg: r.cfg, keys: keys, builders: r.builders}
 
 	if r.cfg.XMSSCache {
 		stage.caches, err = openRecordFile(r.cachePath(), xmss.CacheSize(r.cfg.Leaves))
@@ -576,4 +580,229 @@ func TestXMSSStageCancel(t *testing.T) {
 	assert.Empty(t, readFile(t, stage.keyPath()))
 	assert.Empty(t, readFile(t, stage.cachePath()))
 	assert.NoDirExists(t, filepath.Join(stage.cfg.OutDir, "keys"))
+}
+
+// recordingBuilder hashes with the CPU builder, as the generator sees a GPU, and records
+// the nodes it is asked for. With stopAfter it cancels a context when it has handed
+// over that many runs of nodes.
+type recordingBuilder struct {
+	name string
+
+	mu        sync.Mutex
+	asked     [][2]int // first node and count
+	handed    int
+	stopAfter int
+	stop      context.CancelFunc
+	err       error
+}
+
+var _ xmss.Builder = (*recordingBuilder)(nil)
+
+func (b *recordingBuilder) Name() string {
+	return b.name
+}
+
+func (b *recordingBuilder) Nodes(
+	ctx context.Context, t *xmss.Tree, first uint32, count int, emit func(uint32, []xmss.Node) error,
+) error {
+	b.mu.Lock()
+	b.asked = append(b.asked, [2]int{int(first), count})
+	b.mu.Unlock()
+
+	if b.err != nil {
+		return b.err
+	}
+
+	// A run per node, so that a key can be stopped between two of its nodes.
+	for i := range count {
+		at := first + uint32(i)
+
+		err := xmss.NewCPUBuilder().Nodes(ctx, t, at, 1, func(at uint32, nodes []xmss.Node) error {
+			if err := emit(at, nodes); err != nil {
+				return err
+			}
+
+			b.mu.Lock()
+			defer b.mu.Unlock()
+
+			if b.handed++; b.handed == b.stopAfter {
+				b.stop()
+			}
+
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// TestXMSSStageBuilders builds keys on builders, as on GPUs, and compares the files with
+// those of leanVM.
+func TestXMSSStageBuilders(t *testing.T) {
+	requireXMSS(t)
+
+	ctx := context.Background()
+
+	for _, leaves := range []pq.Range{testLeaves, {First: 0, Last: 2047}, {First: 100, Last: 3000}} {
+		t.Run(leaves.String(), func(t *testing.T) {
+			config := func() Config {
+				return Config{
+					Seed: testSeed(), ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 1,
+					AccountMax: 4, OutDir: keystoreDir(t), Leaves: leaves, Keystores: true,
+					XMSSCache: true, MaxParallel: 2,
+				}
+			}
+
+			leanVM := xmssStageRun{cfg: config()}
+
+			_, err := leanVM.run(ctx, t)
+			require.NoError(t, err)
+
+			built := xmssStageRun{
+				cfg:      config(),
+				builders: []xmss.Builder{&recordingBuilder{name: "a"}, &recordingBuilder{name: "b"}},
+			}
+
+			hook, err := built.run(ctx, t)
+			require.NoError(t, err)
+
+			assert.Equal(t, readFile(t, leanVM.keyPath()), readFile(t, built.keyPath()))
+			assert.Equal(t, readFile(t, leanVM.cachePath()), readFile(t, built.cachePath()))
+			assert.Equal(t, []string{"leanXMSS public key 3/3"}, messages(hook, "leanXMSS public key"))
+
+			// Every account has its keystore.
+			keys := readFile(t, built.keyPath())
+			for account := 1; account < 4; account++ {
+				pubkey := hex.EncodeToString(keys[account*KeyRecordSize:][:36])
+				assert.FileExists(t, filepath.Join(built.cfg.OutDir, "keys", "0x"+pubkey,
+					"voting-keystore.json"))
+			}
+
+			// Without a tree cache the keys are the same.
+			plain := xmssStageRun{cfg: config(), builders: []xmss.Builder{&recordingBuilder{name: "a"}}}
+			plain.cfg.XMSSCache, plain.cfg.Keystores = false, false
+
+			_, err = plain.run(ctx, t)
+			require.NoError(t, err)
+			assert.Equal(t, keys, readFile(t, plain.keyPath()))
+			assert.NoFileExists(t, plain.cachePath())
+		})
+	}
+}
+
+// TestXMSSStageBuildersResume stops a key between two of its nodes and continues it:
+// the nodes that are stored are not hashed again.
+func TestXMSSStageBuildersResume(t *testing.T) {
+	leaves := pq.Range{First: 0, Last: 4095} // 4 nodes
+	cfg := Config{
+		Seed: testSeed(), ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 0, AccountMax: 1,
+		OutDir: keystoreDir(t), Leaves: leaves, XMSSCache: true, MaxParallel: 1,
+	}
+
+	seeds, err := erc8517.Derive(testSeed(), 1, erc8517.RoleValidator, 0)
+	require.NoError(t, err)
+
+	want, err := xmss.ComputeKey(context.Background(), seeds.XMSS, leaves)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stopped := &recordingBuilder{name: "gpu", stopAfter: 2, stop: cancel}
+	stage := xmssStageRun{cfg: cfg, builders: []xmss.Builder{stopped}}
+
+	hook, err := stage.run(ctx, t)
+	require.Equal(t, context.Canceled, err)
+	assert.Empty(t, messages(hook, "leanXMSS public key"))
+
+	// The two nodes that were hashed are stored, the public key is not.
+	assert.Empty(t, readFile(t, stage.keyPath()))
+
+	caches := readFile(t, stage.cachePath())
+	require.Len(t, caches, 8+2*18)
+	assert.Equal(t, want.Cache[8:8+2*18], caches[8:])
+
+	// The second run hashes the two nodes that are missing.
+	resumed := &recordingBuilder{name: "gpu"}
+	stage.builders = []xmss.Builder{resumed}
+
+	hook, err = stage.run(context.Background(), t)
+	require.NoError(t, err)
+
+	assert.Equal(t, [][2]int{{2, 2}}, resumed.asked)
+	assert.Equal(t, want.PublicKey[:], readFile(t, stage.keyPath()))
+	assert.Equal(t, want.Cache, readFile(t, stage.cachePath()))
+	assert.Equal(t, []string{
+		"leanXMSS key of account 0: continued at 50%, 2 of 4 nodes are stored",
+		"leanXMSS key of account 0: 75%",
+		"leanXMSS public key 1/1",
+	}, messages(hook, "leanXMSS"))
+
+	// A third run finds the key and asks for nothing.
+	idle := &recordingBuilder{name: "gpu"}
+	stage.builders = []xmss.Builder{idle}
+
+	_, err = stage.run(context.Background(), t)
+	require.NoError(t, err)
+	assert.Empty(t, idle.asked)
+
+	// A hole in the middle of the stored nodes is hashed alone.
+	holed := append([]byte(nil), want.Cache...)
+	clear(holed[8+18 : 8+2*18])
+	require.NoError(t, os.WriteFile(stage.cachePath(), holed, 0o644))
+	require.NoError(t, os.WriteFile(stage.keyPath(), nil, 0o644))
+
+	filler := &recordingBuilder{name: "gpu"}
+	stage.builders = []xmss.Builder{filler}
+
+	_, err = stage.run(context.Background(), t)
+	require.NoError(t, err)
+	assert.Equal(t, [][2]int{{1, 1}}, filler.asked)
+	assert.Equal(t, want.Cache, readFile(t, stage.cachePath()))
+	assert.Equal(t, want.PublicKey[:], readFile(t, stage.keyPath()))
+}
+
+func TestXMSSStageBuildersErrors(t *testing.T) {
+	cfg := Config{
+		Seed: testSeed(), ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 3, AccountMax: 6,
+		OutDir: keystoreDir(t), Leaves: pq.Range{First: 0, Last: 1023}, XMSSCache: true,
+		MaxParallel: 1,
+	}
+
+	t.Run("names the account and the builder", func(t *testing.T) {
+		failing := &recordingBuilder{name: "cuda:1 (reference)", err: errors.New("the gpu fell off the bus")}
+		stage := xmssStageRun{cfg: cfg, builders: []xmss.Builder{failing}}
+
+		hook, err := stage.run(context.Background(), t)
+		require.ErrorContains(t, err, " on cuda:1 (reference): the gpu fell off the bus")
+		require.ErrorContains(t, err, "failed to build the leanXMSS key of account ")
+		assert.Empty(t, hook.AllEntries())
+		assert.Empty(t, readFile(t, stage.keyPath()))
+	})
+
+	t.Run("cancelled before the run", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		idle := &recordingBuilder{name: "gpu"}
+		stage := xmssStageRun{cfg: cfg, builders: []xmss.Builder{idle}}
+		stage.cfg.OutDir = keystoreDir(t)
+
+		_, err := stage.run(ctx, t)
+		require.Equal(t, context.Canceled, err)
+		assert.Empty(t, idle.asked)
+	})
+
+	t.Run("an account that cannot be derived", func(t *testing.T) {
+		stage := xmssStageRun{cfg: cfg, builders: []xmss.Builder{&recordingBuilder{name: "gpu"}}}
+		stage.cfg.OutDir = keystoreDir(t)
+		stage.cfg.AccountMin, stage.cfg.AccountMax = 1<<31, 1<<31+1
+
+		_, err := stage.run(context.Background(), t)
+		require.EqualError(t, err, "failed to build the leanXMSS key of account 2147483648 on gpu: "+
+			"index 2147483648 out of range [0, 2147483648)")
+	})
 }

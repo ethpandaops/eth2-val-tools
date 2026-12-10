@@ -2,7 +2,7 @@
 
 __*Warning: Use at your own RISK, this is all very EXPERIMENTAL*__
 
-Validator key tooling for automated testnet deployments: BLS keystores for every consensus client, deposit data, BLS-to-execution changes, and the post-quantum keys of [ERC-8517](https://github.com/ethereum/ERCs/blob/master/ERCS/erc-8517.md) accounts, with the VRF keys hashed on GPUs.
+Validator key tooling for automated testnet deployments: BLS keystores for every consensus client, deposit data, BLS-to-execution changes, and the post-quantum keys of [ERC-8517](https://github.com/ethereum/ERCs/blob/master/ERCS/erc-8517.md) accounts, with the leanXMSS and VRF keys hashed on GPUs.
 
 This is a rewrite of [protolambda/eth2-val-tools](https://github.com/protolambda/eth2-val-tools) with the same commands, flags and outputs, except for `pq-keys`, which follows leanVM. See [Coming from protolambda/eth2-val-tools](#coming-from-protolambdaeth2-val-tools) for the differences.
 
@@ -56,7 +56,7 @@ Available Commands:
   bls-address-change Create signed BLS to execution address change messages for the given range of validators. 1 json-encoded message per line.
   completion         Generate the autocompletion script for the specified shell
   deposit-data       Create deposit data for the given range of validators with configurable withdrawal credentials. 1 json-encoded deposit data per line.
-  devices            List the GPUs pq-keys can hash VRF keys on, by the names its --gpu flag takes, and the GPU backends that cannot be used.
+  devices            List the GPUs pq-keys can hash keys on, by the names its --gpu flag takes, and the GPU backends that cannot be used.
   help               Help about any command
   keystores          Build range of keystores for any target format
   mnemonic           Create a random mnemonic
@@ -278,16 +278,16 @@ The keys are those of [leanVM](https://github.com/leanEthereum/leanVM) `0.23.0-b
 
 A key is built over a range: `--xmss-leaves` is the range of leaves a leanXMSS key signs at, `--vrf-slots` the range of slots a VRF key proves. Both are `first:last`, both ends included, or `full`.
 
-- `full`, all `2^32` leaves or slots, is the key of the specification. A full leanXMSS key takes more than a day per account on one core, in one call of leanVM that can be neither stopped nor continued, and its tree cache is 72 MiB. A full VRF key takes seconds per account on a GPU and minutes on a CPU.
+- `full`, all `2^32` leaves or slots, is the key of the specification. A full leanXMSS key takes minutes per account on a fast GPU and hours on a slow one; without a GPU it takes more than a day on one core, in one call of leanVM that can be neither stopped nor continued. Its tree cache is 72 MiB. A full VRF key takes seconds per account on a GPU and minutes on a CPU.
 - A key **pruned** to a smaller range is built in a time proportional to the range and is only usable at the leaves or slots of the range. It is **another key** than the full one and than the key of any other range: its public key or VRF root differs. This is what testnets use.
 
 So the ranges are parameters of the network, like the chain ID: every tool and every client has to use the same ones, and the genesis holds the public keys and roots of exactly these ranges. Neither flag has a default. `--vrf-slots` is not needed for builders and with `--vrf=false`.
 
 The ranges of a run are written to `<name>.json` next to the key files. A run into a directory that holds keys over other ranges fails: use another `--out-loc`.
 
-A run that is stopped can be started again with the same `--out-loc` and the same ranges: finished leanXMSS keys, VRF keys and keystores are kept. A key that is in the making when the run stops is given up and made again from the start, which matters for a full leanXMSS key. `--vrf=false` skips the VRF keys. Builders have no VRF key.
+A run that is stopped can be started again with the same `--out-loc` and the same ranges: finished leanXMSS keys, VRF keys and keystores are kept. A leanXMSS key that a GPU was hashing when the run stopped is continued where it stopped: the nodes of its tree cache are written to `<name>.xmss` as they are hashed, 4096 at a time, which needs `--xmss-cache`. A VRF key, and a leanXMSS key that leanVM was building, is made again from the start. `--vrf=false` skips the VRF keys. Builders have no VRF key.
 
-The VRF keys are hashed on the GPUs of the machine when it has any, see [GPU](#gpu). `--gpu` is `auto` by default and falls back to the CPU. The leanXMSS keys are always built on the CPU, by leanVM.
+Both keys are hashed on the GPUs of the machine when it has any, see [GPU](#gpu). `--gpu` is `auto` by default and falls back to the CPU, where the VRF keys are hashed on all cores and the leanXMSS keys are built by leanVM, `--max-parallel` at a time.
 
 ```
 Generate the post-quantum keys of a range of accounts: ERC-8519 keystores, leanXMSS public keys and tree caches, VRF roots and VRF caches, over a range of leanXMSS leaves and a range of VRF slots.
@@ -297,7 +297,7 @@ Usage:
 
 Flags:
       --chain-id uint        EIP-155 chain ID (DEPOSIT_CHAIN_ID) of the network the keys are used on, e.g. 1 for mainnet.
-      --gpu string           GPUs to hash the VRF keys on: auto (all GPUs of the first of metal, cuda and opencl this machine has, else the cpu), off, all, metal, cuda, opencl, or devices like cuda:0,opencl:1 (see the devices command). (default "auto")
+      --gpu string           GPUs to hash the leanXMSS and VRF keys on: auto (all GPUs of the first of metal, cuda and opencl this machine has, else the cpu), off, all, metal, cuda, opencl, or devices like cuda:0,opencl:1 (see the devices command). (default "auto")
   -h, --help                 help for pq-keys
       --keystores            Write an ERC-8519 keystore and its password for every account. (default true)
       --max-parallel int     Configure maximum number of worker routines deriving public keys. (default 32)
@@ -310,7 +310,7 @@ Flags:
       --vrf                  Hash the VRF key of every validator, for its VRF root and its VRF cache. Disable to only get public keys and keystores. (default true)
       --vrf-slots string     Slots the VRF keys of validators are built over: first:last, both included, or full. The VRF root of an account depends on the range: use the range of the network. full is the key of the specification and hashes 2^32 slots per account.
       --xmss-cache           Write the leanXMSS tree cache of every account, which a validator client loads instead of building the key. (default true)
-      --xmss-leaves string   Leaves the leanXMSS keys are built over: first:last, both included, or full. The public key of an account depends on the range: use the range of the network. full is the key of the specification and takes more than a day per account.
+      --xmss-leaves string   Leaves the leanXMSS keys are built over: first:last, both included, or full. The public key of an account depends on the range: use the range of the network. full is the key of the specification: minutes per account on a fast GPU, more than a day per account without one.
 ```
 
 `--chain-id` and `--xmss-leaves` are required, `--vrf-slots` for validators with VRF keys. On success the path of the `<name>.bin` file is printed to stdout.
@@ -346,9 +346,12 @@ Measured with this repository:
 
 | Key | Range | Machine | Time per account |
 | --- | --- | --- | --- |
-| leanXMSS | `2^16` leaves | one core of an Intel i9-14900K | 1.5 s |
-| leanXMSS | `2^18` leaves | one core of an Intel i9-14900K | 5.9 s |
-| leanXMSS | `full` | one core of an Intel i9-14900K | about 27 h (extrapolated from the smaller ranges, not run) |
+| leanXMSS | `2^16` leaves | one core of an Intel i9-14900K, leanVM | 1.5 s |
+| leanXMSS | `2^18` leaves | one core of an Intel i9-14900K, leanVM | 5.9 s |
+| leanXMSS | `full` | one core of an Intel i9-14900K, leanVM | about 27 h (extrapolated from the smaller ranges, not run) |
+| leanXMSS | `full` | NVIDIA RTX 3090 | 9 min |
+| leanXMSS | `full` | Apple M1 | about 2.4 h (extrapolated from 2 minutes of a run) |
+| leanXMSS | `2^16` leaves | NVIDIA RTX 3090 | 35 ms (256 keys in 9 s) |
 | VRF | `full` | NVIDIA RTX 3090, `cuda` | 5.3 s |
 | VRF | `full` | NVIDIA RTX 3090, `opencl` | 5.1 s |
 | VRF | `full` | Apple M1, `metal` | 90 s |
@@ -356,23 +359,25 @@ Measured with this repository:
 | VRF | `2^20` slots | NVIDIA RTX 3090 | 10 to 30 ms |
 | VRF | `2^20` slots | 32 threads of an Intel i9-14900K, no GPU | 40 ms |
 
-A whole run for 256 validators with `--xmss-leaves=0:65535 --vrf-slots=0:1048575` takes 30 s on the i9-14900K with the RTX 3090, which is the time of the leanXMSS keys: about 20 minutes for 10,000 validators.
+A whole run for 256 validators with `--xmss-leaves=0:65535 --vrf-slots=0:1048575` takes 10 s on the i9-14900K with the RTX 3090, and 38 s on the i9-14900K alone, where it is the time of the leanXMSS keys.
 
-leanXMSS keys are built `--max-parallel` at a time, one core each. With a GPU, they are built on the CPU while the GPU hashes the VRF keys. Without one, they are built first, then the VRF keys one after the other, each on all cores.
+A full leanXMSS key is `2^32` one-time keys of 237 hashes each. Keys over the full range for a large network are a matter of GPU time, about 9 minutes per account and RTX 3090, and of storage: the tree caches of 10,000 accounts are 703 GiB.
 
-A VRF key over a small range is hashed on the CPU even with a GPU: a GPU hashes whole subtrees of `2^10` slots or more, which only ranges of more than `2^18` slots have in their cached layer.
+With a GPU, both kinds of keys are hashed on it in turn, the leanXMSS keys of a small range four at a time, while the CPU checks the nodes of the GPU. Without one, leanVM builds the leanXMSS keys `--max-parallel` at a time, one core each, and then the VRF keys are hashed one after the other, each on all cores.
+
+Keys over a small range are hashed on the CPU even with a GPU. A GPU hashes whole subtrees of `2^10` slots of a VRF key or more, which only ranges of more than `2^18` slots have in their cached layer, and the nodes of a leanXMSS key that have all their `2^10` leaves in the range: a key over less than that is built by leanVM.
 
 ### `devices`
 
 ```
-List the GPUs pq-keys can hash VRF keys on, by the names its --gpu flag takes, and the GPU backends that cannot be used.
+List the GPUs pq-keys can hash keys on, by the names its --gpu flag takes, and the GPU backends that cannot be used.
 
 Usage:
   eth2-val-tools devices [flags]
 
 Flags:
   -h, --help       help for devices
-      --selftest   Open every GPU and hash a small VRF key on it, which is checked against the cpu.
+      --selftest   Open every GPU and hash a small VRF key and a small leanXMSS key on it, which are checked against the cpu.
 ```
 
 Example, a Linux machine with one NVIDIA GPU, which is reachable through CUDA and through OpenCL:
@@ -404,7 +409,7 @@ Prints the version, commit and build time, the Go version and platform, and whet
 
 ## GPU
 
-`pq-keys` hashes the VRF keys on GPUs. Nothing else in the tool uses a GPU: the leanXMSS keys are built by leanVM on the CPU.
+`pq-keys` hashes the VRF keys and the leanXMSS keys on GPUs. Nothing else in the tool uses a GPU.
 
 ### Backends
 
@@ -433,13 +438,15 @@ OpenCL caches the compiled program per device, driver version and kernel source 
 
 With `auto` and `all`, a GPU that cannot be opened is skipped with a warning. A backend or GPU that is named must exist and must open, otherwise the run stops with an error.
 
-Several GPUs are used in parallel, each hashing one key at a time. While GPUs hash, the CPU cores build the leanXMSS keys and tree caches.
+Several GPUs are used in parallel, each hashing its own accounts.
 
 ### Verification
 
-A GPU hashes the nodes of the layer of the tree that the cache of a key holds; the CPU hashes the levels above them, and the nodes at the two ends of a range that are cut by it. Every result of a GPU is checked against the CPU during key generation: its first node, its last node and one node between them, which the nodes themselves pick, are hashed again on the CPU and must match. `devices --selftest` opens every GPU, hashes a small key on it and compares every node with the CPU, which is a quick way to test a driver setup before a long run.
+A GPU hashes the nodes of the layer of the tree that the cache of a key holds; the CPU hashes the levels above them, and the nodes at the two ends of a range that are cut by it. Every result of a GPU is checked against the CPU during key generation: its first node, its last node and one node between them, which the nodes themselves pick, are hashed again on the CPU and must match. `devices --selftest` opens every GPU, hashes a small key of each kind on it and compares every node with the CPU, which is a quick way to test a driver setup before a long run.
 
-The tree itself is checked against leanVM: the tests build keys over ranges of every shape with both and compare the roots and the caches byte for byte.
+For a leanXMSS key a GPU hashes the nodes of level 10 of its tree, which are the nodes of its tree cache, in jobs of up to 4096 nodes, `2^22` one-time keys. The same three nodes of every job are hashed again on the CPU, while the GPU hashes the next job, and a job is only written to the tree cache when they match. The leanXMSS tree is implemented in this repository for that, next to leanVM.
+
+Both trees are checked against leanVM: the tests build keys over ranges of every shape with both and compare the public keys, the roots and the caches byte for byte.
 
 ### Memory
 
@@ -450,6 +457,8 @@ A GPU keeps a buffer of tree nodes whose size depends on the range and on the he
 | 10 (default of `cuda`, `opencl` and `metal`) | 318 MiB |
 | 11 | 159 MiB |
 | 12 | 80 MiB |
+
+The buffer of the leanXMSS keys is 201 MiB, for a job of 4096 nodes, whatever the range and the subtree height.
 
 If the buffer does not fit, hashing fails with an error that says how much is needed and names the flag to raise. The hidden flag `--gpu-subtree-height` of `pq-keys` (10 to 16) sets it: each step up halves the buffer. The lowest height is 10, because the secrets of `2^10` slots come from one SHAKE256 call that a GPU thread reads from start to end. The flag also changes the throughput: 10 was the fastest of 10 to 14 on an RTX 3090.
 
@@ -555,7 +564,7 @@ The kernel of CUDA and OpenCL is one source, in `internal/gpu/kernel`:
 
 | File | Role |
 | --- | --- |
-| `platform.h`, `vrf.h` | The kernel, in the C subset that `nvcc`, OpenCL C 1.2 and a host C compiler accept |
+| `platform.h`, `vrf.h`, `xmss.h` | The kernel, in the C subset that `nvcc`, OpenCL C 1.2 and a host C compiler accept: the VRF tree and the tree of a leanXMSS key |
 | `vrf.cu` | CUDA entry points |
 | `vrf.cl` | OpenCL entry points |
 | `fatbin/vrf.fatbin.gz` | The compiled CUDA kernel, committed and embedded in the binary |
@@ -563,7 +572,7 @@ The kernel of CUDA and OpenCL is one source, in `internal/gpu/kernel`:
 | `Makefile`, `Dockerfile` | The CUDA build and the pinned toolchain it runs in |
 | `hostkernel/` | Test package that compiles the kernel with the host C compiler (cgo) and runs it on the CPU |
 
-The CUDA kernel is committed in compiled form, so that `go build` and `go install` give a CUDA-capable binary and nobody needs `nvcc` to build or test the tool. After a change to `platform.h`, `vrf.h` or `vrf.cu`:
+The CUDA kernel is committed in compiled form, so that `go build` and `go install` give a CUDA-capable binary and nobody needs `nvcc` to build or test the tool. After a change to `platform.h`, `vrf.h`, `xmss.h` or `vrf.cu`:
 
 ```shell
 make kernels-docker   # rebuilds fatbin/ in the pinned container, needs docker only
@@ -572,7 +581,7 @@ git add internal/gpu/kernel/fatbin
 
 The build is reproducible. The toolchain is `internal/gpu/kernel/Dockerfile`: a CUDA 12.8 base image pinned by digest plus `nvcc` pinned by package version, about 45 seconds to build the first time. `make kernels-check` rebuilds the kernel in that container and compares it with the committed files: it needs docker only and runs in CI. A Go test in `internal/gpu/kernel` fails when the sources and `fatbin/SOURCE.sha256` disagree, so a kernel change without a rebuild does not pass `make test`. `make kernels` builds with a local `nvcc`, which is fine for experiments but gives a different fatbin with any other toolkit version: do not commit it.
 
-`vrf.cl` is compiled by the OpenCL driver at run time and needs no rebuild. The Metal kernel is a separate port, `internal/gpu/metal/vrf.metal`, which Metal compiles at run time: a change to the shared kernel has to be made there too.
+`vrf.cl` is compiled by the OpenCL driver at run time and needs no rebuild. The Metal kernel of the VRF tree is a separate port, `internal/gpu/metal/vrf.metal`, which Metal compiles at run time: a change to `vrf.h` has to be made there too. The Metal kernel of the leanXMSS tree is `xmss.h` itself, between `xmss_prelude.metal` and `xmss_entry.metal`.
 
 ### Layout
 
@@ -590,7 +599,7 @@ internal/
   pq/
     erc8517/             post-quantum seeds
     erc8519/             post-quantum keystores
-    xmss/                leanXMSS keys through leanVM (cgo), stub without cgo
+    xmss/                leanXMSS keys through leanVM (cgo), stub without cgo; the tree of a key, CPU builder and GPU-device builder
     range.go             range of leaves or slots a key is built over
     vrf/                 VRF tree, CPU hasher and GPU-device hasher
     keygen/              resumable pq-keys generator and its record files

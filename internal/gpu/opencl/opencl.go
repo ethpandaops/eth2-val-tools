@@ -47,6 +47,8 @@ const (
 	subtreeParts = 16
 	// nodeSize is the size of a tree node in a device buffer, in bytes.
 	nodeSize = gpu.NodeBufferSize
+	// xmssNodeSize is the size of a node of a leanXMSS key in a device buffer.
+	xmssNodeSize = gpu.XMSSNodeBufferSize
 	// prefixSize is the size of the absorbed VRF_SECRET block prefix: 7 lanes.
 	prefixSize = 7 * 8
 
@@ -346,9 +348,14 @@ type worker struct {
 	program   uintptr
 	subtree   uintptr // kernel
 	reduce    uintptr // kernel
-	prefix    uintptr // buffer of prefixSize bytes
+	prefix    uintptr // buffer of prefixSize bytes: the prefix of a tree or the key of a leanXMSS job
 	nodes     uintptr // buffer of nodesSize bytes, 0 before the first job
 	nodesSize uint64
+
+	xmssLeaves    uintptr // kernel
+	xmssReduce    uintptr // kernel
+	xmssNodes     uintptr // buffer of xmssNodesSize bytes, 0 before the first leanXMSS job
+	xmssNodesSize uint64
 }
 
 // open creates the OpenCL objects of the worker. What it created before a failure is
@@ -525,6 +532,8 @@ func (w *worker) createKernels() error {
 	}{
 		{kernel.EntrySubtree, &w.subtree},
 		{kernel.EntryReduce, &w.reduce},
+		{kernel.EntryXMSSLeaves, &w.xmssLeaves},
+		{kernel.EntryXMSSReduce, &w.xmssReduce},
 	} {
 		var code int32
 
@@ -620,6 +629,143 @@ func (w *worker) HashTree(ctx context.Context, job gpu.TreeJob) (*gpu.TreeResult
 	}
 
 	return &gpu.TreeResult{Nodes: gpu.NodesFromBuffer(buffer)}, nil
+}
+
+// HashXMSS implements gpu.Worker. The node buffer holds every level from the leaves up
+// to the nodes of the job: the leaves first, then each next level behind the one before.
+func (w *worker) HashXMSS(ctx context.Context, job gpu.XMSSJob) (*gpu.XMSSResult, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.closed {
+		return nil, errClosed
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	layout, err := gpu.NewXMSSLayout(job)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := w.ensureXMSSNodes(layout.Nodes() * xmssNodeSize); err != nil {
+		return nil, err
+	}
+
+	// The key is uploaded as the kernel reads it, like the prefix of a tree.
+	if err := w.writePrefix(job.Key); err != nil {
+		return nil, err
+	}
+
+	if err := errors.Join(
+		w.lib.setArgMem(w.xmssLeaves, 0, w.prefix),
+		w.lib.setArgMem(w.xmssLeaves, 1, w.xmssNodes),
+		w.lib.setArgUint32(w.xmssLeaves, 2, layout.FirstSubtree),
+	); err != nil {
+		return nil, err
+	}
+
+	// The leaves in parts, each waited for, so that a cancelled job stops soon.
+	for _, part := range layout.Parts(subtreeParts, gpu.MinPartXMSSLeaves) {
+		if err := errors.Join(
+			w.lib.setArgUint32(w.xmssLeaves, 3, part.Base),
+			w.lib.setArgUint32(w.xmssLeaves, 4, part.Count),
+		); err != nil {
+			return nil, err
+		}
+
+		if err := w.launch(w.xmssLeaves, uint64(part.Count)); err != nil {
+			return nil, err
+		}
+
+		if err := clError("clFinish", w.lib.finish(w.queue)); err != nil {
+			return nil, err
+		}
+
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := errors.Join(
+		w.lib.setArgMem(w.xmssReduce, 0, w.prefix),
+		w.lib.setArgMem(w.xmssReduce, 1, w.xmssNodes),
+	); err != nil {
+		return nil, err
+	}
+
+	for k := range layout.Top() {
+		in, _ := layout.Level(k)
+		out, width := layout.Level(k + 1)
+
+		if err := errors.Join(
+			w.lib.setArgUint32(w.xmssReduce, 2, uint32(in)),
+			w.lib.setArgUint32(w.xmssReduce, 3, uint32(out)),
+			w.lib.setArgUint32(w.xmssReduce, 4, uint32(k+1)),
+			w.lib.setArgUint32(w.xmssReduce, 5, layout.FirstSubtree>>(k+1)),
+			w.lib.setArgUint32(w.xmssReduce, 6, uint32(width)),
+		); err != nil {
+			return nil, err
+		}
+
+		if err := w.launch(w.xmssReduce, width); err != nil {
+			return nil, err
+		}
+
+		// Start the level on the device while the next one is set up.
+		if err := clError("clFlush", w.lib.flush(w.queue)); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := clError("clFinish", w.lib.finish(w.queue)); err != nil {
+		return nil, err
+	}
+
+	offset, count := layout.Level(layout.Top())
+	buffer := make([]byte, count*xmssNodeSize)
+
+	if err := w.lib.readBuffer(w.queue, w.xmssNodes, uintptr(offset*xmssNodeSize), buffer); err != nil {
+		return nil, err
+	}
+
+	return &gpu.XMSSResult{Nodes: gpu.XMSSNodesFromBuffer(buffer)}, nil
+}
+
+// ensureXMSSNodes makes the node buffer of leanXMSS jobs size bytes large. The buffer of
+// the job before is kept when it has that size.
+func (w *worker) ensureXMSSNodes(size uint64) error {
+	if w.xmssNodes != 0 && w.xmssNodesSize == size {
+		return nil
+	}
+
+	if w.maxAlloc != 0 && size > w.maxAlloc {
+		return fmt.Errorf("the leanXMSS node buffer needs %d MiB, %s allows %d MiB per allocation",
+			(size+mebibyte-1)/mebibyte, w.info.Name, w.maxAlloc/mebibyte)
+	}
+
+	if w.xmssNodes != 0 {
+		nodes := w.xmssNodes
+		w.xmssNodes, w.xmssNodesSize = 0, 0
+
+		if err := clError("clReleaseMemObject", w.lib.releaseMemObject(nodes)); err != nil {
+			return err
+		}
+	}
+
+	var code int32
+
+	nodes := w.lib.createBuffer(w.context, clMemReadWrite, uintptr(size), nil, &code)
+	if err := clError("clCreateBuffer", code); err != nil {
+		return fmt.Errorf("failed to allocate the leanXMSS node buffer of %d MiB: %w",
+			(size+mebibyte-1)/mebibyte, err)
+	}
+
+	w.xmssNodes, w.xmssNodesSize = nodes, size
+
+	return nil
 }
 
 // ensureNodes makes the node buffer size bytes large. The buffer of the job before is
@@ -762,9 +908,9 @@ func (w *worker) Close() error {
 
 // releaseProgram releases the kernels and the program.
 func (w *worker) releaseProgram() error {
-	failures := make([]error, 0, 3)
+	failures := make([]error, 0, 5)
 
-	for _, kernel := range []*uintptr{&w.subtree, &w.reduce} {
+	for _, kernel := range []*uintptr{&w.subtree, &w.reduce, &w.xmssLeaves, &w.xmssReduce} {
 		if *kernel != 0 {
 			failures = append(failures,
 				clError("clReleaseKernel", w.lib.releaseKernel(*kernel)))
@@ -782,14 +928,14 @@ func (w *worker) releaseProgram() error {
 
 // release releases every OpenCL object of the worker, each once.
 func (w *worker) release() error {
-	failures := make([]error, 0, 5)
+	failures := make([]error, 0, 7)
 
 	if w.queue != 0 {
 		// Nothing may still run on the objects that are released below.
 		failures = append(failures, clError("clFinish", w.lib.finish(w.queue)))
 	}
 
-	for _, mem := range []*uintptr{&w.nodes, &w.prefix} {
+	for _, mem := range []*uintptr{&w.nodes, &w.xmssNodes, &w.prefix} {
 		if *mem != 0 {
 			failures = append(failures,
 				clError("clReleaseMemObject", w.lib.releaseMemObject(*mem)))
@@ -797,7 +943,7 @@ func (w *worker) release() error {
 		}
 	}
 
-	w.nodesSize = 0
+	w.nodesSize, w.xmssNodesSize = 0, 0
 
 	failures = append(failures, w.releaseProgram())
 

@@ -249,3 +249,67 @@ func TestNodesFromDevice(t *testing.T) {
 
 	assert.Equal(t, []gpu.Node{{}, want}, gpu.NodesFromBuffer(buffer))
 }
+
+func TestNewXMSSLayout(t *testing.T) {
+	layout, err := gpu.NewXMSSLayout(gpu.XMSSJob{First: 5, Count: 3})
+	require.NoError(t, err)
+
+	// 3072 leaves from leaf 5120 on, and the 10 levels above them.
+	assert.Zero(t, layout.SubtreeHeight)
+	assert.Equal(t, uint32(5120), layout.FirstSubtree)
+	assert.Equal(t, uint64(3), layout.Count)
+	assert.Equal(t, 10, layout.Top())
+	assert.Equal(t, uint64(3072), layout.Subtrees())
+	assert.Equal(t, []uint64{0, 3072, 4608, 5376, 5760, 5952, 6048, 6096, 6120, 6132, 6138},
+		layout.Offsets)
+	assert.Equal(t, uint64(6141), layout.Nodes())
+
+	offset, count := layout.Level(10)
+	assert.Equal(t, uint64(6138), offset)
+	assert.Equal(t, uint64(3), count)
+
+	// The largest job, at the end of the tree: 2^22 leaves in 16 launches.
+	layout, err = gpu.NewXMSSLayout(gpu.XMSSJob{First: 1<<22 - gpu.MaxXMSSNodes, Count: gpu.MaxXMSSNodes})
+	require.NoError(t, err)
+	assert.Equal(t, uint32(1<<32-1<<22), layout.FirstSubtree)
+	assert.Equal(t, uint64(1<<23-1<<12), layout.Nodes())
+	assert.Len(t, layout.Parts(16, gpu.MinPartXMSSLeaves), 16)
+
+	rejects := []struct {
+		name    string
+		job     gpu.XMSSJob
+		wantErr string
+	}{
+		{"no nodes", gpu.XMSSJob{}, "invalid number of leanXMSS nodes 0: must be between 1 and 4096"},
+		{"negative count", gpu.XMSSJob{Count: -1}, "invalid number of leanXMSS nodes -1"},
+		{"too many nodes", gpu.XMSSJob{Count: 4097}, "invalid number of leanXMSS nodes 4097"},
+		{"first node past the tree", gpu.XMSSJob{First: 1 << 22, Count: 1},
+			"invalid leanXMSS nodes: 1 from node 4194304 on, level 10 has 4194304"},
+		{"nodes past the tree", gpu.XMSSJob{First: 1<<22 - 1, Count: 2},
+			"invalid leanXMSS nodes: 2 from node 4194303 on, level 10 has 4194304"},
+	}
+
+	for _, tt := range rejects {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := gpu.NewXMSSLayout(tt.job)
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+func TestXMSSNodesFromDevice(t *testing.T) {
+	lanes := []uint64{0x0807060504030201, 0x100f0e0d0c0b0a09, 0xffffffffffff1211, 0xaaaaaaaaaaaaaaaa}
+
+	var want gpu.XMSSNode
+	for i := range want {
+		want[i] = byte(i + 1)
+	}
+
+	// The 6 bytes after a node and the lanes after it are not part of it.
+	assert.Equal(t, want, gpu.XMSSNodeFromLanes(lanes))
+
+	buffer := make([]byte, 2*gpu.XMSSNodeBufferSize+5)
+	copy(buffer[gpu.XMSSNodeBufferSize:], want[:])
+
+	assert.Equal(t, []gpu.XMSSNode{{}, want}, gpu.XMSSNodesFromBuffer(buffer))
+}

@@ -22,6 +22,7 @@ import (
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu/kernel"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/vrf"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq/xmss"
 )
 
 // envRequire turns "no opencl device" from a skipped test into a failed one. The CI job
@@ -691,6 +692,76 @@ func TestKey(t *testing.T) {
 		require.NoError(t, hasher.Close())
 
 		_, err = hasher.Key(t.Context(), seed, slots)
+		require.ErrorIs(t, err, errClosed)
+	})
+}
+
+// TestHashXMSS hashes nodes of leanXMSS keys and compares them with the reference
+// worker's, which hashes them with the tree of the xmss package.
+func TestHashXMSS(t *testing.T) {
+	tests := []struct {
+		name   string
+		leaves pq.Range
+		first  uint32
+		count  int
+	}{
+		{"first node", pq.FullRange, 0, 1},
+		{"nodes in the middle of the tree", pq.FullRange, 0x2a5c37, 3},
+		{"last nodes of the tree", pq.FullRange, 1<<22 - 2, 2},
+		{"pruned key", pq.Range{First: 5000, Last: 1 << 20}, 5, 4},
+		{"the same buffer again", pq.Range{First: 5000, Last: 1 << 20}, 100, 4},
+	}
+
+	forEachDevice(t, func(t *testing.T, dev *device, log logrus.FieldLogger, _ *logtest.Hook) {
+		w := openWorker(t, dev, log, gpu.MinSubtreeHeight)
+		reference := gputest.NewReferenceWorker(w.Info(), w.SubtreeHeight())
+
+		for _, test := range tests {
+			tree, err := xmss.NewTree(testSeed("xmss "+test.name), test.leaves)
+			require.NoError(t, err)
+
+			job := gpu.XMSSJob{Key: tree.KernelKey(), First: test.first, Count: test.count}
+
+			want, err := reference.HashXMSS(t.Context(), job)
+			require.NoError(t, err)
+
+			got, err := w.HashXMSS(t.Context(), job)
+			require.NoError(t, err, test.name)
+			require.Equal(t, want, got, test.name)
+		}
+
+		for _, job := range []gpu.XMSSJob{
+			{}, {Count: -1}, {Count: gpu.MaxXMSSNodes + 1}, {First: 1 << 22, Count: 1},
+			{First: 1<<22 - 1, Count: 2},
+		} {
+			result, err := w.HashXMSS(t.Context(), job)
+			require.ErrorContains(t, err, "leanXMSS nodes")
+			require.Nil(t, result)
+		}
+
+		// A buffer that is larger than the device allows.
+		limit := w.maxAlloc
+		w.maxAlloc = 1024
+
+		_, err := w.HashXMSS(t.Context(), gpu.XMSSJob{Count: 1})
+		require.EqualError(t, err, fmt.Sprintf(
+			"the leanXMSS node buffer needs 1 MiB, %s allows 0 MiB per allocation", dev.info.Name))
+
+		w.maxAlloc = limit
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		result, err := w.HashXMSS(ctx, gpu.XMSSJob{Count: 1})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, result)
+
+		// Trees and leanXMSS keys are hashed by one worker in turn.
+		requireReference(t, w, testSeed("after xmss"), 11, 3, 2)
+
+		require.NoError(t, w.Close())
+
+		_, err = w.HashXMSS(t.Context(), gpu.XMSSJob{Count: 1})
 		require.ErrorIs(t, err, errClosed)
 	})
 }

@@ -52,8 +52,10 @@ type deviceCounts struct {
 	closed atomic.Int64
 	// closedAgain is the number of Close calls on a worker that was closed before.
 	closedAgain atomic.Int64
-	// trees is the number of jobs hashed: one per VRF key.
+	// trees is the number of VRF jobs hashed: one per VRF key.
 	trees atomic.Int64
+	// xmssJobs is the number of leanXMSS jobs hashed.
+	xmssJobs atomic.Int64
 
 	mu      sync.Mutex
 	heights []int
@@ -148,6 +150,21 @@ func (w *countingWorker) HashTree(ctx context.Context, job gpu.TreeJob) (*gpu.Tr
 	}
 
 	w.device.counts.trees.Add(1)
+
+	if w.device.corruptNode {
+		result.Nodes[0][0] ^= 1
+	}
+
+	return result, nil
+}
+
+func (w *countingWorker) HashXMSS(ctx context.Context, job gpu.XMSSJob) (*gpu.XMSSResult, error) {
+	result, err := w.Worker.HashXMSS(ctx, job)
+	if err != nil {
+		return nil, err
+	}
+
+	w.device.counts.xmssJobs.Add(1)
 
 	if w.device.corruptNode {
 		result.Nodes[0][0] ^= 1
@@ -313,6 +330,8 @@ func TestPQKeysCommand(t *testing.T) {
 
 		assert.EqualValues(t, 2, f.cudaCounts.opened.Load())
 		assert.EqualValues(t, 2, f.cudaCounts.trees.Load(), "one job per account")
+		assert.Zero(t, f.cudaCounts.xmssJobs.Load(), "a key over 16 leaves has no node for a gpu")
+		assert.NotContains(t, res.stderr, "hashing leanXMSS keys")
 		assert.Equal(t, []int{10, 10}, f.cudaCounts.openedHeights())
 		f.cudaCounts.requireAllClosedOnce(t)
 		assert.Empty(t, f.openclCounts.openedHeights(), "auto uses the first backend only")
@@ -389,8 +408,93 @@ func TestPQKeysCommand(t *testing.T) {
 	}
 }
 
+// TestPQKeysCommandXMSSOnGPU generates leanXMSS keys over a range that has whole nodes
+// of the cache, which GPUs hash, and compares the files with those of leanVM.
+func TestPQKeysCommandXMSSOnGPU(t *testing.T) {
+	requireLeanXMSS(t)
+
+	const (
+		// Two whole nodes between two nodes the range cuts.
+		leaves     = "1000:3100"
+		gpuHashing = `msg="hashing leanXMSS keys on the gpu (cuda:0 (reference a), cuda:1 (reference b))"`
+		cpuHashing = `msg="hashing leanXMSS keys on the cpu: no gpu in use"`
+	)
+
+	f := newPQKeysFixture()
+	gpuOut := filepath.Join(t.TempDir(), "out")
+	gpuBase := pqKeysBase(t, gpuOut, erc8517.RoleBuilder)
+
+	// Builders have no VRF key: the GPUs are opened for the leanXMSS keys alone.
+	res := runWithProviders(t.Context(), f.providers, pqKeysArgs(gpuOut,
+		"--role", "builder", "--source-max", "3", "--xmss-leaves", leaves)...)
+	require.Equal(t, 0, res.code, res.stderr)
+
+	assert.Equal(t, gpuBase+".bin\n", res.stdout)
+	assert.Equal(t, 1, res.registries)
+	assert.Contains(t, res.stderr, gpuHashing)
+	assert.NotContains(t, res.stderr, "hashing VRF keys")
+	assert.NotContains(t, res.stderr, "WARNING")
+
+	assert.EqualValues(t, 2, f.cudaCounts.opened.Load())
+	assert.EqualValues(t, 3, f.cudaCounts.xmssJobs.Load(), "one job per account")
+	assert.Zero(t, f.cudaCounts.trees.Load())
+	f.cudaCounts.requireAllClosedOnce(t)
+
+	gpuKeys := requireFile(t, gpuBase+".bin")
+	require.Len(t, gpuKeys, 3*keygen.KeyRecordSize)
+	assert.Equal(t, `{"xmss_leaves":"1000:3100"}`+"\n", string(requireFile(t, gpuBase+".json")))
+
+	keystores, err := filepath.Glob(filepath.Join(gpuOut, "keys", "*", "voting-keystore.json"))
+	require.NoError(t, err)
+	assert.Len(t, keystores, 3)
+
+	t.Run("the files of leanVM", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "out")
+		base := pqKeysBase(t, out, erc8517.RoleBuilder)
+
+		res := runWithProviders(t.Context(), noGPUProviders(), pqKeysArgs(out,
+			"--role", "builder", "--source-max", "3", "--xmss-leaves", leaves)...)
+		require.Equal(t, 0, res.code, res.stderr)
+
+		assert.Contains(t, res.stderr, cpuHashing)
+		assert.Equal(t, gpuKeys, requireFile(t, base+".bin"))
+		assert.Equal(t, requireFile(t, gpuBase+".xmss"), requireFile(t, base+".xmss"))
+	})
+
+	t.Run("validators hash both keys on the gpus", func(t *testing.T) {
+		f := newPQKeysFixture()
+		out := filepath.Join(t.TempDir(), "out")
+
+		res := runWithProviders(t.Context(), f.providers, pqKeysArgs(out,
+			"--source-max", "2", "--xmss-leaves", leaves, "--keystores=false")...)
+		require.Equal(t, 0, res.code, res.stderr)
+
+		assert.Contains(t, res.stderr, gpuHashing)
+		assert.Contains(t, res.stderr, "hashing VRF keys on the gpu")
+		assert.EqualValues(t, 2, f.cudaCounts.opened.Load(), "one worker per gpu hashes both")
+		assert.EqualValues(t, 2, f.cudaCounts.xmssJobs.Load())
+		assert.EqualValues(t, 2, f.cudaCounts.trees.Load())
+		f.cudaCounts.requireAllClosedOnce(t)
+	})
+
+	t.Run("a gpu that hashes wrong", func(t *testing.T) {
+		f := newPQKeysFixture()
+		f.cuda[0].corruptNode = true
+
+		res := runWithProviders(t.Context(), f.providers, pqKeysArgs(t.TempDir(),
+			"--role", "builder", "--source-max", "1", "--xmss-leaves", leaves, "--gpu", "cuda:0")...)
+
+		assert.Equal(t, 1, res.code)
+		assert.Empty(t, res.stdout)
+		assert.Contains(t, res.stderr, "\nfailed to generate post-quantum keys: "+
+			"failed to build the leanXMSS key of account 0 on cuda:0 (reference a): "+
+			"gpu hashed node 1 of level 10 to ")
+		f.cudaCounts.requireAllClosedOnce(t)
+	})
+}
+
 // TestPQKeysCommandWithoutVRF checks that no GPU is looked for, and no warning
-// printed, when no VRF key is hashed: --gpu cuda fails on this machine otherwise.
+// printed, when no VRF key is hashed and the leanXMSS keys have no node for a GPU: --gpu cuda fails on this machine otherwise.
 func TestPQKeysCommandWithoutVRF(t *testing.T) {
 	requireLeanXMSS(t)
 
@@ -737,7 +841,7 @@ func TestPQKeysCommandErrors(t *testing.T) {
 	}
 }
 
-func TestOpenHashers(t *testing.T) {
+func TestOpenWorkers(t *testing.T) {
 	errNoMemory := errors.New("out of memory")
 
 	cases := []struct {
@@ -827,12 +931,12 @@ func TestOpenHashers(t *testing.T) {
 
 			log, hook := logrustest.NewNullLogger()
 
-			hashers, err := openHashers(t.Context(), log, gpu.NewRegistry(log, providers...),
+			workers, err := openWorkers(t.Context(), log, gpu.NewRegistry(log, providers...),
 				c.selector, c.height)
 
 			if c.err != "" {
 				require.EqualError(t, err, c.err)
-				assert.Nil(t, hashers)
+				assert.Nil(t, workers)
 				assert.Equal(t, c.opened, f.cudaCounts.opened.Load())
 				// What was open when the error came is closed again.
 				f.cudaCounts.requireAllClosedOnce(t)
@@ -842,17 +946,20 @@ func TestOpenHashers(t *testing.T) {
 
 			require.NoError(t, err)
 
-			names := make([]string, 0, len(hashers))
+			names := make([]string, 0, len(workers))
 
-			for _, hasher := range hashers {
-				names = append(names, hasher.Name())
-				assert.False(t, hasher.UsesCPU())
+			for _, worker := range workers {
+				names = append(names, workerName(worker))
+
+				// The hasher and the builder of a GPU name it the same way.
+				assert.Equal(t, workerName(worker), vrf.NewDeviceHasher(worker).Name())
+				assert.Equal(t, workerName(worker), xmss.NewDeviceBuilder(worker).Name())
 			}
 
 			// In the order of the selector, which is the order of the log line.
 			assert.Equal(t, strings.Join(c.names, ", "), strings.Join(names, ", "))
-			assert.Equal(t, strings.Join(c.names, ", "), hasherNames(hashers))
-			assert.Len(t, hashers, len(c.names))
+			assert.Equal(t, strings.Join(c.names, ", "), workerNames(workers))
+			assert.Len(t, workers, len(c.names))
 
 			warnings := warningEntries(hook)
 			require.Len(t, warnings, len(c.warnings))
@@ -867,28 +974,28 @@ func TestOpenHashers(t *testing.T) {
 				assert.Equal(t, c.height, height)
 			}
 
-			// The hashers are open until the caller closes them.
+			// The workers are open until the caller closes them.
 			assert.Equal(t, c.opened, f.cudaCounts.opened.Load())
 			assert.Zero(t, f.cudaCounts.closed.Load())
 
-			if len(hashers) > 0 {
+			if len(workers) > 0 {
 				seed := [32]byte{1}
 
 				want, err := vrf.ComputeKey(t.Context(), seed, testSlots)
 				require.NoError(t, err)
 
-				got, err := hashers[0].Key(t.Context(), seed, testSlots)
+				got, err := vrf.NewDeviceHasher(workers[0]).Key(t.Context(), seed, testSlots)
 				require.NoError(t, err)
 				assert.Equal(t, want, got)
 			}
 
-			closeHashers(log, hashers)
+			closeWorkers(log, workers)
 			f.cudaCounts.requireAllClosedOnce(t)
 		})
 	}
 }
 
-func TestOpenHashersCancelled(t *testing.T) {
+func TestOpenWorkersCancelled(t *testing.T) {
 	log, hook := logrustest.NewNullLogger()
 
 	t.Run("before the devices are listed", func(t *testing.T) {
@@ -896,7 +1003,7 @@ func TestOpenHashersCancelled(t *testing.T) {
 		registry := gpu.NewRegistry(log, f.providers...)
 
 		// The registry reports a backend it cannot list in a stopped run as not usable.
-		_, err := openHashers(cancelledContext(t), log, registry, "cuda", 0)
+		_, err := openWorkers(cancelledContext(t), log, registry, "cuda", 0)
 		require.ErrorIs(t, err, context.Canceled)
 
 		assert.Empty(t, f.cudaCounts.openedHeights())
@@ -919,10 +1026,10 @@ func TestOpenHashersCancelled(t *testing.T) {
 			defer cancel()
 
 			// cuda:0 opens; the stop arrives before cuda:1 is opened.
-			hashers, err := openHashers(ctx, log, &cancellingRegistry{Registry: registry, cancel: cancel},
+			workers, err := openWorkers(ctx, log, &cancellingRegistry{Registry: registry, cancel: cancel},
 				selector, 0)
 			require.ErrorIs(t, err, context.Canceled)
-			assert.Nil(t, hashers)
+			assert.Nil(t, workers)
 			assert.Empty(t, warningEntries(hook), "nothing is skipped")
 			f.cudaCounts.requireAllClosedOnce(t)
 		})
@@ -1033,8 +1140,8 @@ func TestPQKeysFlags(t *testing.T) {
 			"",
 			"Leaves the leanXMSS keys are built over: first:last, both included, or full. " +
 				"The public key of an account depends on the range: use the range of the " +
-				"network. full is the key of the specification and takes more than a day " +
-				"per account.",
+				"network. full is the key of the specification: minutes per account on a " +
+				"fast GPU, more than a day per account without one.",
 		},
 		"vrf-slots": {
 			"",
@@ -1055,7 +1162,7 @@ func TestPQKeysFlags(t *testing.T) {
 		},
 		"gpu": {
 			"auto",
-			"GPUs to hash the VRF keys on: auto (all GPUs of the first of metal, cuda and " +
+			"GPUs to hash the leanXMSS and VRF keys on: auto (all GPUs of the first of metal, cuda and " +
 				"opencl this machine has, else the cpu), off, all, metal, cuda, opencl, or " +
 				"devices like cuda:0,opencl:1 (see the devices command).",
 		},

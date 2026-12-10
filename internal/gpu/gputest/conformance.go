@@ -13,6 +13,7 @@ import (
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/vrf"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq/xmss"
 )
 
 const (
@@ -50,12 +51,28 @@ var conformanceRanges = []pq.Range{
 	{First: math.MaxUint32 - 1<<19 + 1, Last: math.MaxUint32},
 }
 
+// conformanceXMSSJobs are leanXMSS jobs at the start, in the middle and at the end of
+// the tree of a key over all leaves, and of a key over a range, whose public parameter
+// is another.
+var conformanceXMSSJobs = []struct {
+	leaves pq.Range
+	first  uint32
+	count  int
+}{
+	{pq.FullRange, 0, 1},
+	{pq.FullRange, 0x2a5c37, 3},
+	{pq.FullRange, 1<<22 - 2, 2},
+	{pq.Range{First: 5000, Last: 1 << 20}, 5, 4},
+}
+
 // RunConformance is the test suite every backend runs against its worker. open is
 // called once, with the subtree height the worker must use. The suite requires that
 //
 //   - the nodes of a job equal the reference worker's, for layers of several heights
 //     and places on one worker;
 //   - the key the device hasher derives from the worker equals the CPU's;
+//   - the nodes of a leanXMSS job equal the reference worker's, and the key a device
+//     builder builds on the worker equals the CPU's;
 //   - a further job with another seed and fewer nodes succeeds (buffer reuse);
 //   - a cancelled context returns promptly with context.Canceled, and the worker
 //     hashes correctly afterwards;
@@ -93,6 +110,25 @@ func RunConformance(t *testing.T, open func(subtreeHeight int) (gpu.Worker, erro
 		})
 	}
 
+	for _, job := range conformanceXMSSJobs {
+		t.Run(fmt.Sprintf("xmss leaves %s nodes %d+%d", job.leaves, job.first, job.count),
+			func(t *testing.T) {
+				requireXMSSNodes(t, worker, seed, job.leaves, job.first, job.count)
+			})
+	}
+
+	t.Run("xmss key", func(t *testing.T) {
+		// Two whole nodes for the worker between two the range cuts.
+		leaves := pq.Range{First: 1000, Last: 3100}
+
+		key, err := xmss.BuildKey(t.Context(), xmss.NewDeviceBuilder(worker), seed, leaves)
+		require.NoError(t, err)
+
+		cpu, err := xmss.ComputeKey(t.Context(), seed, leaves)
+		require.NoError(t, err)
+		require.Equal(t, cpu, key)
+	})
+
 	t.Run("buffer reuse", func(t *testing.T) {
 		requireNodes(t, worker, otherSeed, conformanceSubtreeHeight+1, 7, 3)
 	})
@@ -113,6 +149,15 @@ func RunConformance(t *testing.T, open func(subtreeHeight int) (gpu.Worker, erro
 		require.Less(t, time.Since(start), conformanceCancelTimeout)
 
 		requireNodes(t, worker, otherSeed, conformanceSubtreeHeight+2, 9, 2)
+
+		tree, err := xmss.NewTree(seed, pq.FullRange)
+		require.NoError(t, err)
+
+		xmssResult, err := worker.HashXMSS(ctx, gpu.XMSSJob{Key: tree.KernelKey(), Count: 2})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, xmssResult)
+
+		requireXMSSNodes(t, worker, otherSeed, pq.FullRange, 9, 2)
 	})
 
 	closed = true
@@ -141,6 +186,34 @@ func requireNodes(
 	for i := range want.Nodes {
 		require.Equal(t, hex.EncodeToString(want.Nodes[i][:]),
 			hex.EncodeToString(got.Nodes[i][:]), "node %d", first+uint64(i))
+	}
+}
+
+// requireXMSSNodes hashes one leanXMSS job for the key of seed over leaves on worker and
+// compares its nodes with the reference worker's.
+func requireXMSSNodes(
+	t *testing.T, worker gpu.Worker, seed [32]byte, leaves pq.Range, first uint32, count int,
+) {
+	t.Helper()
+
+	ctx := t.Context()
+
+	tree, err := xmss.NewTree(seed, leaves)
+	require.NoError(t, err)
+
+	job := gpu.XMSSJob{Key: tree.KernelKey(), First: first, Count: count}
+
+	want, err := NewReferenceWorker(worker.Info(), worker.SubtreeHeight()).HashXMSS(ctx, job)
+	require.NoError(t, err)
+
+	got, err := worker.HashXMSS(ctx, job)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Len(t, got.Nodes, count)
+
+	for i := range want.Nodes {
+		require.Equal(t, hex.EncodeToString(want.Nodes[i][:]),
+			hex.EncodeToString(got.Nodes[i][:]), "node %d", first+uint32(i))
 	}
 }
 

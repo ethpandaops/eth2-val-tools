@@ -15,6 +15,10 @@
 @property(nonatomic, strong) id<MTLDevice> device;
 @property(nonatomic, strong) id<MTLComputePipelineState> subtreePipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> reducePipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> xmssLeavesPipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> xmssReducePipeline;
+@property(nonatomic, strong) id<MTLBuffer> xmssNodes;
+@property(nonatomic, assign) NSUInteger xmssNodesLength;
 @property(nonatomic, strong) id<MTLCommandQueue> queue;
 @property(nonatomic, strong) id<MTLBuffer> nodes;
 @property(nonatomic, strong) id<MTLBuffer> laneBuffer;
@@ -48,6 +52,21 @@ static NSArray<id<MTLDevice>> *allDevices(void) {
         return @[];
     }
     return @[device];
+}
+
+/* The pipeline of the kernel function name of library, or nil with the reason in err. */
+static id<MTLComputePipelineState> newPipeline(id<MTLDevice> device, id<MTLLibrary> library, NSString *name, char *err, int err_len) {
+    id<MTLFunction> function = [library newFunctionWithName:name];
+    if (function == nil) {
+        fail(err, err_len, [NSString stringWithFormat:@"the shader has no %@ function", name]);
+        return nil;
+    }
+    NSError *error = nil;
+    id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:function error:&error];
+    if (pipeline == nil) {
+        fail(err, err_len, error.localizedDescription);
+    }
+    return pipeline;
 }
 
 int pqvrf_metal_device_count(void) {
@@ -90,21 +109,12 @@ int pqvrf_metal_new(int index, const char *source, void **handle, char *err, int
         if (library == nil) {
             return fail(err, err_len, error.localizedDescription);
         }
-        id<MTLFunction> subtreeFunction = [library newFunctionWithName:@"subtree"];
-        if (subtreeFunction == nil) {
-            return fail(err, err_len, @"the shader has no subtree function");
-        }
-        id<MTLFunction> reduceFunction = [library newFunctionWithName:@"reduce"];
-        if (reduceFunction == nil) {
-            return fail(err, err_len, @"the shader has no reduce function");
-        }
-        id<MTLComputePipelineState> subtreePipeline = [device newComputePipelineStateWithFunction:subtreeFunction error:&error];
-        if (subtreePipeline == nil) {
-            return fail(err, err_len, error.localizedDescription);
-        }
-        id<MTLComputePipelineState> reducePipeline = [device newComputePipelineStateWithFunction:reduceFunction error:&error];
-        if (reducePipeline == nil) {
-            return fail(err, err_len, error.localizedDescription);
+        id<MTLComputePipelineState> subtreePipeline = newPipeline(device, library, @"subtree", err, err_len);
+        id<MTLComputePipelineState> reducePipeline = newPipeline(device, library, @"reduce", err, err_len);
+        id<MTLComputePipelineState> xmssLeavesPipeline = newPipeline(device, library, @"xmss_leaves", err, err_len);
+        id<MTLComputePipelineState> xmssReducePipeline = newPipeline(device, library, @"xmss_reduce", err, err_len);
+        if (subtreePipeline == nil || reducePipeline == nil || xmssLeavesPipeline == nil || xmssReducePipeline == nil) {
+            return 1;
         }
         id<MTLCommandQueue> queue = [device newCommandQueue];
         if (queue == nil) {
@@ -119,6 +129,10 @@ int pqvrf_metal_new(int index, const char *source, void **handle, char *err, int
         worker.device = device;
         worker.subtreePipeline = subtreePipeline;
         worker.reducePipeline = reducePipeline;
+        worker.xmssLeavesPipeline = xmssLeavesPipeline;
+        worker.xmssReducePipeline = xmssReducePipeline;
+        worker.xmssNodes = nil;
+        worker.xmssNodesLength = 0;
         worker.queue = queue;
         worker.laneBuffer = laneBuffer;
         worker.nodes = nil;
@@ -218,6 +232,100 @@ int pqvrf_metal_run(void *handle, const uint32_t *lanes, uint32_t first_subtree,
     }
 }
 
+/* The size of a node of a leanXMSS key in its buffer: 3 lanes. */
+#define PQVRF_XMSS_NODE_BYTES 24
+/* The level of the nodes of a leanXMSS job, the highest number of nodes of a job
+ * (gpu.MaxXMSSNodes) and the smallest number of leaves worth a dispatch of their own
+ * (gpu.MinPartXMSSLeaves). */
+#define PQVRF_XMSS_LEVEL 10
+#define PQVRF_XMSS_MAX_NODES 4096
+#define PQVRF_XMSS_MIN_PART_LEAVES 262144
+
+int pqvrf_metal_xmss(void *handle, const uint64_t *key, uint32_t first_leaf, uint64_t count, uint64_t *out, char *err, int err_len) {
+    @autoreleasepool {
+        if (handle == NULL) {
+            return fail(err, err_len, @"no metal worker");
+        }
+        PQVRFMetalWorker *worker = (__bridge PQVRFMetalWorker *)handle;
+        id<MTLDevice> device = worker.device;
+        id<MTLComputePipelineState> leavesPipeline = worker.xmssLeavesPipeline;
+        id<MTLComputePipelineState> reducePipeline = worker.xmssReducePipeline;
+        id<MTLBuffer> keyBuffer = worker.laneBuffer;
+
+        if (count == 0 || count > PQVRF_XMSS_MAX_NODES) {
+            return fail(err, err_len, [NSString stringWithFormat:@"invalid job: %llu leanXMSS nodes", (unsigned long long)count]);
+        }
+        NSUInteger leaves = (NSUInteger)count << PQVRF_XMSS_LEVEL;
+
+        /* Level k has leaves >> k nodes and starts at node offsets[k]. */
+        NSUInteger offsets[PQVRF_XMSS_LEVEL + 1];
+        NSUInteger total = 0;
+        for (int k = 0; k <= PQVRF_XMSS_LEVEL; k++) {
+            offsets[k] = total;
+            total += leaves >> k;
+        }
+        NSUInteger length = total * PQVRF_XMSS_NODE_BYTES;
+        if (worker.xmssNodes == nil || worker.xmssNodesLength != length) {
+            if (length > device.maxBufferLength) {
+                return fail(err, err_len, [NSString stringWithFormat:@"the leanXMSS node buffer needs %llu MiB, the device allows %llu MiB per buffer",
+                                                                     (unsigned long long)(length >> 20), (unsigned long long)(device.maxBufferLength >> 20)]);
+            }
+            worker.xmssNodes = [device newBufferWithLength:length options:MTLResourceStorageModeShared];
+            worker.xmssNodesLength = length;
+            if (worker.xmssNodes == nil) {
+                worker.xmssNodesLength = 0;
+                return fail(err, err_len, @"could not allocate the leanXMSS node buffer");
+            }
+        }
+        id<MTLBuffer> nodes = worker.xmssNodes;
+        memcpy(keyBuffer.contents, key, 7 * 8);
+
+        id<MTLCommandBuffer> commands = [worker.queue commandBuffer];
+        if (commands == nil) {
+            return fail(err, err_len, @"could not create the command buffer");
+        }
+        NSUInteger parts = MIN((NSUInteger)PQVRF_SUBTREE_PARTS, MAX((NSUInteger)1, leaves / PQVRF_XMSS_MIN_PART_LEAVES));
+        NSUInteger per = (leaves + parts - 1) / parts;
+        for (NSUInteger done = 0; done < leaves; done += per) {
+            NSUInteger n = MIN(per, leaves - done);
+            id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+            [encoder setComputePipelineState:leavesPipeline];
+            [encoder setBuffer:keyBuffer offset:0 atIndex:0];
+            [encoder setBuffer:nodes offset:0 atIndex:1];
+            uint32_t base = (uint32_t)done;
+            [encoder setBytes:&base length:4 atIndex:2];
+            [encoder setBytes:&first_leaf length:4 atIndex:3];
+            NSUInteger group = MIN(MIN((NSUInteger)256, leavesPipeline.maxTotalThreadsPerThreadgroup), n);
+            [encoder dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+            [encoder endEncoding];
+        }
+        for (int k = 0; k < PQVRF_XMSS_LEVEL; k++) {
+            NSUInteger n = leaves >> (k + 1);
+            uint32_t level = (uint32_t)(k + 1);
+            uint32_t first = first_leaf >> (k + 1);
+            id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+            [encoder setComputePipelineState:reducePipeline];
+            [encoder setBuffer:keyBuffer offset:0 atIndex:0];
+            [encoder setBuffer:nodes offset:offsets[k] * PQVRF_XMSS_NODE_BYTES atIndex:1];
+            [encoder setBuffer:nodes offset:offsets[k + 1] * PQVRF_XMSS_NODE_BYTES atIndex:2];
+            [encoder setBytes:&level length:4 atIndex:3];
+            [encoder setBytes:&first length:4 atIndex:4];
+            NSUInteger group = MIN(MIN((NSUInteger)256, reducePipeline.maxTotalThreadsPerThreadgroup), n);
+            [encoder dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+            [encoder endEncoding];
+        }
+        [commands commit];
+        [commands waitUntilCompleted];
+        if (commands.error != nil) {
+            return fail(err, err_len, commands.error.localizedDescription);
+        }
+
+        const uint8_t *bytes = nodes.contents;
+        memcpy(out, bytes + offsets[PQVRF_XMSS_LEVEL] * PQVRF_XMSS_NODE_BYTES, (size_t)count * PQVRF_XMSS_NODE_BYTES);
+        return 0;
+    }
+}
+
 void pqvrf_metal_free(void *handle) {
     @autoreleasepool {
         if (handle == NULL) {
@@ -227,5 +335,6 @@ void pqvrf_metal_free(void *handle) {
          * worker, and with it the device objects, at the end of this scope. */
         PQVRFMetalWorker *worker = (__bridge_transfer PQVRFMetalWorker *)handle;
         worker.nodes = nil;
+        worker.xmssNodes = nil;
     }
 }

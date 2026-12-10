@@ -104,16 +104,20 @@ type Generator interface {
 }
 
 type generator struct {
-	log     logrus.FieldLogger
-	cfg     Config
-	hashers []vrf.Hasher
+	log      logrus.FieldLogger
+	cfg      Config
+	hashers  []vrf.Hasher
+	builders []xmss.Builder
 }
 
 var _ Generator = (*generator)(nil)
 
 // New validates cfg. hashers hash the VRF keys, one worker goroutine each; when
-// empty and VRF keys are wanted, a CPU hasher is used. The generator closes none of them.
-func New(log logrus.FieldLogger, cfg Config, hashers []vrf.Hasher) (Generator, error) {
+// empty and VRF keys are wanted, a CPU hasher is used. builders hash the leanXMSS keys,
+// on GPUs; when empty, leanVM builds them on the CPU. The generator closes none of them.
+func New(
+	log logrus.FieldLogger, cfg Config, hashers []vrf.Hasher, builders []xmss.Builder,
+) (Generator, error) {
 	if !xmss.Supported {
 		return nil, xmss.ErrUnsupported
 	}
@@ -127,10 +131,15 @@ func New(log logrus.FieldLogger, cfg Config, hashers []vrf.Hasher) (Generator, e
 		return nil, errors.New("a VRF hasher is nil")
 	}
 
+	if slices.Contains(builders, nil) {
+		return nil, errors.New("a leanXMSS builder is nil")
+	}
+
 	return &generator{
-		log:     log.WithField("package", "keygen"),
-		cfg:     cfg,
-		hashers: slices.Clone(hashers),
+		log:      log.WithField("package", "keygen"),
+		cfg:      cfg,
+		hashers:  slices.Clone(hashers),
+		builders: slices.Clone(builders),
 	}, nil
 }
 
@@ -225,7 +234,7 @@ func (g *generator) Run(ctx context.Context) (res *Result, err error) {
 	}
 	defer closeFile(keys)
 
-	keyStage := &xmssStage{log: g.log, cfg: cfg, keys: keys}
+	keyStage := &xmssStage{log: g.log, cfg: cfg, keys: keys, builders: g.builders}
 
 	if cfg.XMSSCache {
 		keyStage.caches, err = openRecordFile(base+cacheFileExt, xmss.CacheSize(cfg.Leaves))

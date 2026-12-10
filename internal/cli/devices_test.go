@@ -12,6 +12,7 @@ import (
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu"
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu/gputest"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/vrf"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq/xmss"
 )
 
 const gibibyte = 1 << 30
@@ -229,6 +230,13 @@ func TestSelftestKey(t *testing.T) {
 	assert.NotEqual(t, [32]byte{}, test.seed)
 	assert.NotEqual(t, vrf.Value{}, test.key.Root)
 	assert.Len(t, test.key.Cache, vrf.CacheSize(selftestSlots))
+	assert.NotEqual(t, xmss.Key{}.PublicKey, test.xmss.PublicKey)
+
+	// The leanXMSS key has nodes a device hashes and one the range cuts.
+	_, whole := xmss.WholeNodes(selftestLeaves)
+	_, all := xmss.CacheNodes(selftestLeaves)
+	assert.Equal(t, 3, whole)
+	assert.Equal(t, 4, all)
 
 	// The cached layer of the key is above the subtrees every backend defaults to, so
 	// that a selftest runs the subtree and the reduce kernel, and its last node is one
@@ -245,6 +253,7 @@ func TestSelftestKey(t *testing.T) {
 		require.NoError(t, test.run(t.Context(), log, device), "height %d", height)
 		assert.EqualValues(t, 1, counts.opened.Load())
 		assert.EqualValues(t, 1, counts.trees.Load(), "the device hashed the key")
+		assert.EqualValues(t, 1, counts.xmssJobs.Load(), "the device hashed the leanXMSS key")
 		counts.requireAllClosedOnce(t)
 	}
 
@@ -267,12 +276,13 @@ func TestDevicesFlags(t *testing.T) {
 	cmd := findCommand(t, "devices")
 
 	assert.Equal(t, "devices", cmd.Use)
-	assert.Equal(t, "List the GPUs pq-keys can hash VRF keys on, by the names its --gpu flag "+
+	assert.Equal(t, "List the GPUs pq-keys can hash keys on, by the names its --gpu flag "+
 		"takes, and the GPU backends that cannot be used.", cmd.Short)
 	assert.Equal(t, map[string]flagSpec{
 		"selftest": {
 			"false",
-			"Open every GPU and hash a small VRF key on it, which is checked against the cpu.",
+			"Open every GPU and hash a small VRF key and a small leanXMSS key on it, which are " +
+				"checked against the cpu.",
 		},
 	}, localFlags(cmd))
 }

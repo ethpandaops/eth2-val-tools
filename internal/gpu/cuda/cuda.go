@@ -39,6 +39,8 @@ const (
 	subtreeParts = 16
 	// nodeSize is the size of a tree node in a device buffer, in bytes.
 	nodeSize = gpu.NodeBufferSize
+	// xmssNodeSize is the size of a node of a leanXMSS key in a device buffer.
+	xmssNodeSize = gpu.XMSSNodeBufferSize
 	// prefixSize is the size of the job prefix in bytes: 7 keccak lanes.
 	prefixSize = 56
 	// deviceNameSize is the size of the buffer a device name is read into.
@@ -223,15 +225,16 @@ func (d *device) Open(
 	return w, nil
 }
 
-// request is one HashTree call on its way to the thread of the worker.
+// request is one job on its way to the thread of the worker.
 type request struct {
-	ctx   context.Context // of the call: it travels with the job to the worker thread
-	job   gpu.TreeJob
+	// run hashes the job on the session, on the worker thread, with the context of the
+	// call that brought it.
+	run   func(s *session) (any, error)
 	reply chan reply // buffered: the worker never waits for a caller that gave up
 }
 
 type reply struct {
-	result *gpu.TreeResult
+	result any
 	err    error
 }
 
@@ -265,11 +268,42 @@ func (w *worker) SubtreeHeight() int {
 // HashTree implements gpu.Worker. When ctx is cancelled it returns at once; the thread
 // stops the job at its next launch boundary and then serves the next one.
 func (w *worker) HashTree(ctx context.Context, job gpu.TreeJob) (*gpu.TreeResult, error) {
+	result, err := w.do(ctx, func(s *session) (any, error) { return s.hashTree(ctx, job) })
+	if err != nil {
+		return nil, err
+	}
+
+	tree, ok := result.(*gpu.TreeResult)
+	if !ok {
+		return nil, errors.New("the cuda worker returned no tree result")
+	}
+
+	return tree, nil
+}
+
+// HashXMSS implements gpu.Worker. When ctx is cancelled it returns at once; the thread
+// stops the job at its next launch boundary and then serves the next one.
+func (w *worker) HashXMSS(ctx context.Context, job gpu.XMSSJob) (*gpu.XMSSResult, error) {
+	result, err := w.do(ctx, func(s *session) (any, error) { return s.hashXMSS(ctx, job) })
+	if err != nil {
+		return nil, err
+	}
+
+	nodes, ok := result.(*gpu.XMSSResult)
+	if !ok {
+		return nil, errors.New("the cuda worker returned no leanXMSS result")
+	}
+
+	return nodes, nil
+}
+
+// do hands a job to the worker thread and waits for its result.
+func (w *worker) do(ctx context.Context, run func(s *session) (any, error)) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	req := &request{ctx: ctx, job: job, reply: make(chan reply, 1)}
+	req := &request{run: run, reply: make(chan reply, 1)}
 
 	select {
 	case w.requests <- req:
@@ -318,7 +352,7 @@ func (w *worker) run(s *session, opened chan<- error) {
 	for {
 		select {
 		case req := <-w.requests:
-			result, err := s.hashTree(req.ctx, req.job)
+			result, err := req.run(s)
 			req.reply <- reply{result: result, err: err}
 		case <-w.quit:
 			w.closeErr = s.close()
@@ -348,6 +382,21 @@ type launchArgs struct {
 	out    uint64
 	pairs  uint32
 	reduce [3]unsafe.Pointer
+
+	// xmss_leaves(key, out, first, base, count), key in the prefix buffer
+	xmssNodes  uint64
+	xmssFirst  uint32
+	xmssBase   uint32
+	xmssCount  uint32
+	xmssLeaves [5]unsafe.Pointer
+
+	// xmss_reduce(key, in, out, level, first, count)
+	xmssIn     uint64
+	xmssOut    uint64
+	xmssLevel  uint32
+	xmssIndex  uint32
+	xmssPairs  uint32
+	xmssReduce [6]unsafe.Pointer
 }
 
 // bind points the parameter lists at the values, in the order of the kernel signatures.
@@ -367,6 +416,21 @@ func (a *launchArgs) bind() {
 		unsafe.Pointer(&a.out),
 		unsafe.Pointer(&a.pairs),
 	}
+	a.xmssLeaves = [5]unsafe.Pointer{
+		unsafe.Pointer(&a.prefix),
+		unsafe.Pointer(&a.xmssNodes),
+		unsafe.Pointer(&a.xmssFirst),
+		unsafe.Pointer(&a.xmssBase),
+		unsafe.Pointer(&a.xmssCount),
+	}
+	a.xmssReduce = [6]unsafe.Pointer{
+		unsafe.Pointer(&a.prefix),
+		unsafe.Pointer(&a.xmssIn),
+		unsafe.Pointer(&a.xmssOut),
+		unsafe.Pointer(&a.xmssLevel),
+		unsafe.Pointer(&a.xmssIndex),
+		unsafe.Pointer(&a.xmssPairs),
+	}
 }
 
 // session is the driver state of one worker. All of it is created, used and released
@@ -382,9 +446,14 @@ type session struct {
 	module    uintptr // CUmodule
 	subtree   uintptr // CUfunction
 	reduce    uintptr // CUfunction
-	prefix    uint64  // CUdeviceptr of the 56-byte prefix
+	prefix    uint64  // CUdeviceptr of the 56-byte prefix of a tree, or key of a leanXMSS job
 	nodes     uint64  // CUdeviceptr of the node buffer
 	nodesSize uint64  // bytes, 0 when there is none
+
+	xmssLeaves    uintptr // CUfunction
+	xmssReduce    uintptr // CUfunction
+	xmssNodes     uint64  // CUdeviceptr of the node buffer of leanXMSS jobs
+	xmssNodesSize uint64  // bytes, 0 when there is none
 
 	args launchArgs
 }
@@ -423,6 +492,18 @@ func (s *session) open() error {
 			s.drv.wrap("cuModuleGetFunction", rc))
 	}
 
+	for _, entry := range []struct {
+		function *uintptr
+		name     string
+	}{
+		{&s.xmssLeaves, kernel.EntryXMSSLeaves},
+		{&s.xmssReduce, kernel.EntryXMSSReduce},
+	} {
+		if rc := s.drv.cuModuleGetFunction(entry.function, s.module, entry.name); rc != cuSuccess {
+			return fmt.Errorf("no %s kernel: %w", entry.name, s.drv.wrap("cuModuleGetFunction", rc))
+		}
+	}
+
 	if rc := s.drv.cuMemAlloc(&s.prefix, prefixSize); rc != cuSuccess {
 		return s.drv.wrap("cuMemAlloc_v2", rc)
 	}
@@ -435,9 +516,13 @@ func (s *session) open() error {
 // close releases everything open acquired and hashTree allocated. It runs on the
 // worker thread, after open succeeded or failed.
 func (s *session) close() error {
-	errs := make([]error, 0, 5)
+	errs := make([]error, 0, 6)
 
 	if err := s.freeNodes(); err != nil {
+		errs = append(errs, err)
+	}
+
+	if err := s.freeXMSSNodes(); err != nil {
 		errs = append(errs, err)
 	}
 
@@ -454,7 +539,7 @@ func (s *session) close() error {
 			errs = append(errs, s.drv.wrap("cuModuleUnload", rc))
 		}
 
-		s.module, s.subtree, s.reduce = 0, 0, 0
+		s.module, s.subtree, s.reduce, s.xmssLeaves, s.xmssReduce = 0, 0, 0, 0, 0
 	}
 
 	if s.retained {
@@ -635,6 +720,135 @@ func (s *session) readNodes(offset, count uint64) (*gpu.TreeResult, error) {
 
 	for i := range result.Nodes {
 		result.Nodes[i] = gpu.NodeFromLanes(lanes[i*gpu.NodeLanes:])
+	}
+
+	return result, nil
+}
+
+// freeXMSSNodes frees the node buffer of leanXMSS jobs, if there is one.
+func (s *session) freeXMSSNodes() error {
+	if s.xmssNodesSize == 0 {
+		return nil
+	}
+
+	rc := s.drv.cuMemFree(s.xmssNodes)
+	s.xmssNodes, s.xmssNodesSize = 0, 0
+
+	if rc != cuSuccess {
+		return s.drv.wrap("cuMemFree_v2", rc)
+	}
+
+	return nil
+}
+
+// resizeXMSSNodes makes the node buffer of leanXMSS jobs size bytes long. It is
+// reallocated only when the size changes: the jobs of a key, but for its last, are of
+// one size.
+func (s *session) resizeXMSSNodes(size uint64) error {
+	if s.xmssNodesSize == size {
+		return nil
+	}
+
+	if err := s.freeXMSSNodes(); err != nil {
+		return err
+	}
+
+	if rc := s.drv.cuMemAlloc(&s.xmssNodes, uintptr(size)); rc != cuSuccess {
+		s.xmssNodes = 0
+
+		return fmt.Errorf("failed to allocate the leanXMSS node buffer of %d MiB on %s: %w",
+			size/mebibyte, s.info.Name, s.drv.wrap("cuMemAlloc_v2", rc))
+	}
+
+	s.xmssNodesSize = size
+
+	return nil
+}
+
+// hashXMSS runs one leanXMSS job: the leaves kernel writes every leaf below the nodes of
+// the job to level 0 of the node buffer, the reduce kernel hashes each level into the
+// next one behind it, and the nodes of level 10, those of the job, are read back.
+func (s *session) hashXMSS(ctx context.Context, job gpu.XMSSJob) (*gpu.XMSSResult, error) {
+	layout, err := gpu.NewXMSSLayout(job)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if err := s.resizeXMSSNodes(layout.Nodes() * xmssNodeSize); err != nil {
+		return nil, err
+	}
+
+	if rc := s.drv.cuMemcpyHtoD(s.prefix, &job.Key[0], prefixSize); rc != cuSuccess {
+		return nil, s.drv.wrap("cuMemcpyHtoD_v2", rc)
+	}
+
+	s.args.prefix = s.prefix
+	s.args.xmssNodes = s.xmssNodes
+	s.args.xmssFirst = layout.FirstSubtree
+
+	// The leaves in parts, each waited for: between two of them no kernel is running
+	// and a cancelled job stops.
+	for _, part := range layout.Parts(subtreeParts, gpu.MinPartXMSSLeaves) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		s.args.xmssBase = part.Base
+		s.args.xmssCount = part.Count
+
+		if rc := s.launch(s.xmssLeaves, part.Count, &s.args.xmssLeaves[0]); rc != cuSuccess {
+			return nil, fmt.Errorf("the leanXMSS leaves kernel failed to launch: %w",
+				s.drv.wrap("cuLaunchKernel", rc))
+		}
+
+		if rc := s.drv.cuCtxSynchronize(); rc != cuSuccess {
+			return nil, fmt.Errorf("the leanXMSS leaves kernel failed: %w",
+				s.drv.wrap("cuCtxSynchronize", rc))
+		}
+	}
+
+	// The levels queue up on the device in order, so one wait at the end is enough.
+	for k := range layout.Top() {
+		in, _ := layout.Level(k)
+		out, pairs := layout.Level(k + 1)
+
+		s.args.xmssIn = s.xmssNodes + in*xmssNodeSize
+		s.args.xmssOut = s.xmssNodes + out*xmssNodeSize
+		s.args.xmssLevel = uint32(k + 1)
+		s.args.xmssIndex = layout.FirstSubtree >> (k + 1)
+		s.args.xmssPairs = uint32(pairs)
+
+		if rc := s.launch(s.xmssReduce, s.args.xmssPairs, &s.args.xmssReduce[0]); rc != cuSuccess {
+			// Let the launches before this one finish: the buffer they write to may be
+			// freed by the next job. The launch failure is the error to report.
+			_ = s.drv.cuCtxSynchronize()
+
+			return nil, fmt.Errorf("the leanXMSS reduce kernel failed to launch: %w",
+				s.drv.wrap("cuLaunchKernel", rc))
+		}
+	}
+
+	if rc := s.drv.cuCtxSynchronize(); rc != cuSuccess {
+		return nil, fmt.Errorf("the leanXMSS reduce kernel failed: %w",
+			s.drv.wrap("cuCtxSynchronize", rc))
+	}
+
+	offset, count := layout.Level(layout.Top())
+	lanes := make([]uint64, count*gpu.XMSSNodeLanes)
+
+	rc := s.drv.cuMemcpyDtoH(&lanes[0], s.xmssNodes+offset*xmssNodeSize, uintptr(count*xmssNodeSize))
+	if rc != cuSuccess {
+		return nil, s.drv.wrap("cuMemcpyDtoH_v2", rc)
+	}
+
+	result := &gpu.XMSSResult{Nodes: make([]gpu.XMSSNode, count)}
+
+	for i := range result.Nodes {
+		result.Nodes[i] = gpu.XMSSNodeFromLanes(lanes[i*gpu.XMSSNodeLanes:])
 	}
 
 	return result, nil

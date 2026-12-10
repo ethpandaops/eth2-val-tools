@@ -390,7 +390,7 @@ func TestNew(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "out")
 
 	if !xmss.Supported {
-		gen, err := New(log, validConfig(out), nil)
+		gen, err := New(log, validConfig(out), nil, nil)
 		require.ErrorIs(t, err, xmss.ErrUnsupported)
 		assert.Nil(t, gen)
 		assert.NoDirExists(t, out)
@@ -403,21 +403,27 @@ func TestNew(t *testing.T) {
 			cfg := validConfig(out)
 			tt.change(&cfg)
 
-			gen, err := New(log, cfg, nil)
+			gen, err := New(log, cfg, nil, nil)
 			require.EqualError(t, err, tt.want)
 			assert.Nil(t, gen)
 		})
 	}
 
 	t.Run("nil hasher", func(t *testing.T) {
-		gen, err := New(log, validConfig(out), []vrf.Hasher{referenceHasher(0), nil})
+		gen, err := New(log, validConfig(out), []vrf.Hasher{referenceHasher(0), nil}, nil)
 		require.EqualError(t, err, "a VRF hasher is nil")
+		assert.Nil(t, gen)
+	})
+
+	t.Run("nil builder", func(t *testing.T) {
+		gen, err := New(log, validConfig(out), nil, []xmss.Builder{xmss.NewCPUBuilder(), nil})
+		require.EqualError(t, err, "a leanXMSS builder is nil")
 		assert.Nil(t, gen)
 	})
 
 	t.Run("valid config", func(t *testing.T) {
 		for _, hashers := range [][]vrf.Hasher{nil, {}, {referenceHasher(0), vrf.NewCPUHasher()}} {
-			gen, err := New(log, validConfig(out), hashers)
+			gen, err := New(log, validConfig(out), hashers, nil)
 			require.NoError(t, err)
 			assert.NotNil(t, gen)
 		}
@@ -439,7 +445,7 @@ func TestGenerateKeys(t *testing.T) {
 	cfg := validConfig(out)
 	log, hook := logrustest.NewNullLogger()
 
-	gen, err := New(log, cfg, nil)
+	gen, err := New(log, cfg, nil, nil)
 	require.NoError(t, err)
 
 	res, err := gen.Run(ctx)
@@ -558,7 +564,7 @@ func TestGenerateKeys(t *testing.T) {
 		more := cfg
 		more.AccountMax = 3
 
-		gen, err := New(log, more, nil)
+		gen, err := New(log, more, nil, nil)
 		require.NoError(t, err)
 
 		res, err := gen.Run(ctx)
@@ -608,7 +614,7 @@ func TestGenerateKeys(t *testing.T) {
 			other := cfg
 			change(&other)
 
-			gen, err := New(log, other, nil)
+			gen, err := New(log, other, nil, nil)
 			require.NoError(t, err)
 
 			res, err := gen.Run(ctx)
@@ -636,7 +642,7 @@ func TestGenerateKeys(t *testing.T) {
 		closed := referenceHasher(0)
 		require.NoError(t, closed.Close())
 
-		gen, err := New(log, builders, []vrf.Hasher{closed})
+		gen, err := New(log, builders, []vrf.Hasher{closed}, nil)
 		require.NoError(t, err)
 
 		res, err := gen.Run(ctx)
@@ -681,7 +687,7 @@ func TestGenerateKeysWithGPU(t *testing.T) {
 	run := func(t *testing.T, ctx context.Context, cfg Config, hashers []vrf.Hasher) error {
 		t.Helper()
 
-		gen, err := New(log, cfg, hashers)
+		gen, err := New(log, cfg, hashers, nil)
 		require.NoError(t, err)
 
 		res, err := gen.Run(ctx)
@@ -736,6 +742,21 @@ func TestGenerateKeysWithGPU(t *testing.T) {
 		require.NoError(t, run(t, context.Background(), config(out), hashers))
 
 		gpuKeys, gpuStates := files(t, out)
+
+		// With builders the leanXMSS keys are hashed like on a GPU: the same keys.
+		builtOut := t.TempDir()
+		builtCfg := config(builtOut)
+
+		gen, err := New(log, builtCfg, []vrf.Hasher{referenceHasher(2)},
+			[]xmss.Builder{xmss.NewCPUBuilder()})
+		require.NoError(t, err)
+
+		_, err = gen.Run(context.Background())
+		require.NoError(t, err)
+
+		builtKeys, builtStates := files(t, builtOut)
+		assert.Equal(t, cpuKeys, builtKeys)
+		assert.Equal(t, cpuStates, builtStates)
 
 		require.Len(t, gpuKeys, 4*KeyRecordSize)
 		assert.Equal(t, cpuKeys, gpuKeys)

@@ -30,6 +30,14 @@ int pqvrf_metal_new(int index, const char *source, void **handle, char *err, int
 int pqvrf_metal_run(void *handle, const uint32_t *lanes, uint32_t first_subtree,
                     uint64_t count, int top, uint32_t *out, char *err, int err_len);
 
+/* Hashes count nodes of level 10 of the tree of a leanXMSS key: the 1024 * count leaves
+ * from the leaf first_leaf on, and the 10 levels above them. key holds the public
+ * parameter and the seed of the key as 7 little-endian 64-bit lanes. out receives
+ * 3 * count lanes: the count nodes in order, 18 bytes each in 3 lanes. Calls on one
+ * worker must not overlap. */
+int pqvrf_metal_xmss(void *handle, const uint64_t *key, uint32_t first_leaf, uint64_t count,
+                     uint64_t *out, char *err, int err_len);
+
 /* Releases a worker. handle may be NULL. */
 void pqvrf_metal_free(void *handle);
 

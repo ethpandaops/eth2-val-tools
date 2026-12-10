@@ -21,6 +21,7 @@ import (
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu/gputest"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/vrf"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq/xmss"
 )
 
 // testLog returns a logger that formats every level and writes nowhere.
@@ -508,5 +509,95 @@ func TestGoString(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			require.Equal(t, test.want, goString(test.buffer))
 		})
+	}
+}
+
+// xmssJob is a leanXMSS job for nodes of the key of a labelled seed over leaves.
+func xmssJob(t *testing.T, label string, leaves pq.Range, first uint32, count int) gpu.XMSSJob {
+	t.Helper()
+
+	tree, err := xmss.NewTree(testSeed(label), leaves)
+	require.NoError(t, err)
+
+	return gpu.XMSSJob{Key: tree.KernelKey(), First: first, Count: count}
+}
+
+// requireXMSS hashes job on worker and compares its nodes with the reference worker's,
+// which hashes them with the tree of the xmss package.
+func requireXMSS(t *testing.T, worker gpu.Worker, job gpu.XMSSJob) {
+	t.Helper()
+
+	got, err := worker.HashXMSS(t.Context(), job)
+	require.NoError(t, err)
+
+	want, err := gputest.NewReferenceWorker(worker.Info(), worker.SubtreeHeight()).
+		HashXMSS(t.Context(), job)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
+func TestHashXMSS(t *testing.T) {
+	worker := openWorker(t, 0)
+
+	tests := []struct {
+		name   string
+		leaves pq.Range
+		first  uint32
+		count  int
+	}{
+		{"first node", pq.FullRange, 0, 1},
+		{"nodes in the middle of the tree", pq.FullRange, 0x2a5c37, 5},
+		{"last nodes of the tree", pq.FullRange, 1<<22 - 3, 3},
+		{"pruned key", pq.Range{First: 5000, Last: 1 << 20}, 5, 16},
+		{"the same buffer again", pq.Range{First: 5000, Last: 1 << 20}, 100, 16},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			requireXMSS(t, worker, xmssJob(t, "xmss "+test.name, test.leaves, test.first, test.count))
+		})
+	}
+
+	t.Run("rejects", func(t *testing.T) {
+		for _, job := range []gpu.XMSSJob{
+			{}, {Count: -1}, {Count: gpu.MaxXMSSNodes + 1}, {First: 1 << 22, Count: 1},
+			{First: 1<<22 - 1, Count: 2},
+		} {
+			result, err := worker.HashXMSS(t.Context(), job)
+			require.ErrorContains(t, err, "leanXMSS nodes")
+			require.Nil(t, result)
+		}
+	})
+
+	t.Run("cancelled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		result, err := worker.HashXMSS(ctx, xmssJob(t, "cancelled", pq.FullRange, 0, 1))
+		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, result)
+	})
+
+	// Trees and leanXMSS keys are hashed by one worker in turn.
+	requireKey(t, worker, testSeed("after xmss"), pq.Range{Last: 1<<20 - 1})
+	requireXMSS(t, worker, xmssJob(t, "after a tree", pq.FullRange, 77, 2))
+}
+
+// TestHashXMSSLargestJob hashes a job of the highest number of nodes, 2^22 leaves, and
+// checks the nodes at its ends and in its middle.
+func TestHashXMSSLargestJob(t *testing.T) {
+	worker := openWorker(t, 0)
+	job := xmssJob(t, "largest job", pq.FullRange, 1<<21, gpu.MaxXMSSNodes)
+
+	got, err := worker.HashXMSS(t.Context(), job)
+	require.NoError(t, err)
+	require.Len(t, got.Nodes, gpu.MaxXMSSNodes)
+
+	tree := xmss.TreeFromKernelKey(job.Key)
+
+	for _, i := range []uint32{0, 1, gpu.MaxXMSSNodes / 2, gpu.MaxXMSSNodes - 1} {
+		want, err := tree.Node(xmss.CacheLevel, job.First+i)
+		require.NoError(t, err)
+		require.Equal(t, want, got.Nodes[i], "node %d", i)
 	}
 }

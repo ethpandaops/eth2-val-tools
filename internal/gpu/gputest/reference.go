@@ -16,6 +16,7 @@ import (
 
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/vrf"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq/xmss"
 )
 
 // DefaultSubtreeHeight is the subtree height of a reference device opened without one.
@@ -98,6 +99,39 @@ func (w *referenceWorker) HashTree(ctx context.Context, job gpu.TreeJob) (*gpu.T
 	}
 
 	return &gpu.TreeResult{Nodes: level}, nil
+}
+
+// HashXMSS implements gpu.Worker.
+func (w *referenceWorker) HashXMSS(ctx context.Context, job gpu.XMSSJob) (*gpu.XMSSResult, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.closed {
+		return nil, errClosed
+	}
+
+	if _, err := gpu.NewXMSSLayout(job); err != nil {
+		return nil, err
+	}
+
+	// The kernels work on the public parameter and the seed as they are.
+	tree := xmss.TreeFromKernelKey(job.Key)
+	nodes := make([]gpu.XMSSNode, job.Count)
+
+	for i := range nodes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		node, err := tree.Node(xmss.CacheLevel, job.First+uint32(i))
+		if err != nil {
+			return nil, err
+		}
+
+		nodes[i] = node
+	}
+
+	return &gpu.XMSSResult{Nodes: nodes}, nil
 }
 
 // Close implements gpu.Worker.

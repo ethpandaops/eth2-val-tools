@@ -16,6 +16,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/ethpandaops/eth2-val-tools/internal/gpu"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/erc8517"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/erc8519"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/xmss"
@@ -28,25 +29,250 @@ const (
 	passwordBytes = 32
 	// cacheTailSize is the number of bytes at the end of a tree cache record that are
 	// read to tell whether the record was written: its last node.
-	cacheTailSize = 18
+	cacheTailSize = xmss.NodeSize
+	// cacheHeaderSize is the number of bytes a tree cache record starts with before
+	// its nodes: the range of the key.
+	cacheHeaderSize = 8
+	// smallKeysPerBuilder is the number of keys a builder hashes at a time when a key
+	// is one job of a GPU: the GPU hashes one while the CPU checks the others.
+	smallKeysPerBuilder = 4
+	// buildProgressStep is the share of a key, in percent, between two progress lines
+	// of a key of many jobs.
+	buildProgressStep = 10
 )
 
 // xmssStage builds the leanXMSS key of every account of a config: it writes the
 // public key to the key file, and the tree cache and the keystore when asked for. An
 // account that has its public key, and its tree cache when asked for, is not built
 // again.
+//
+// Without builders the keys are built by leanVM on the CPU, each in one call. With
+// builders, GPUs, the nodes of the cache of a key are hashed in jobs and written to the
+// tree cache as they come: a key that was stopped is continued where it stopped.
 type xmssStage struct {
-	log    logrus.FieldLogger
-	cfg    Config
-	keys   *recordFile
-	caches *recordFile // nil without Config.XMSSCache
+	log      logrus.FieldLogger
+	cfg      Config
+	keys     *recordFile
+	caches   *recordFile    // nil without Config.XMSSCache
+	builders []xmss.Builder // none: leanVM builds the keys
 }
 
-// run builds the keys, Config.MaxParallel at a time. When ctx is cancelled it starts no
+// run builds the keys.
+func (s *xmssStage) run(ctx context.Context) error {
+	if len(s.builders) > 0 {
+		return s.runBuilders(ctx)
+	}
+
+	return s.runLeanVM(ctx)
+}
+
+// runBuilders hands the accounts out to the builders, a few goroutines per builder
+// when a key is a single job and one when it is many. The first error stops all of
+// them; when ctx is cancelled the stage returns ctx.Err().
+func (s *xmssStage) runBuilders(ctx context.Context) error {
+	count := s.cfg.AccountMax - s.cfg.AccountMin
+	perBuilder := 1
+
+	if _, nodes := xmss.CacheNodes(s.cfg.Leaves); nodes <= gpu.MaxXMSSNodes {
+		perBuilder = smallKeysPerBuilder
+	}
+
+	g, gctx := errgroup.WithContext(ctx)
+	accounts := make(chan uint64)
+
+	g.Go(func() error {
+		defer close(accounts)
+
+		for account := s.cfg.AccountMin; account < s.cfg.AccountMax; account++ {
+			select {
+			case accounts <- account:
+			case <-gctx.Done():
+				return gctx.Err()
+			}
+		}
+
+		return nil
+	})
+
+	var done atomic.Uint64
+
+	for _, builder := range s.builders {
+		for range perBuilder {
+			g.Go(func() error {
+				for account := range accounts {
+					if err := gctx.Err(); err != nil {
+						return err
+					}
+
+					if err := s.generateOn(gctx, builder, account); err != nil {
+						if ctxErr := gctx.Err(); ctxErr != nil {
+							return ctxErr
+						}
+
+						return fmt.Errorf("failed to build the leanXMSS key of account %d on %s: %w",
+							account, builder.Name(), err)
+					}
+
+					if n := done.Add(1); n%xmssProgressStep == 0 || n == count || perBuilder == 1 {
+						s.log.Infof("leanXMSS public key %d/%d", n, count)
+					}
+				}
+
+				return nil
+			})
+		}
+	}
+
+	return g.Wait()
+}
+
+// generateOn makes sure the key of one account is stored, hashing it on builder when
+// it is not, and writes its keystore.
+func (s *xmssStage) generateOn(ctx context.Context, builder xmss.Builder, account uint64) error {
+	accountSeed, err := erc8517.AccountSeed(s.cfg.Seed, s.cfg.ChainID, s.cfg.Role, account)
+	if err != nil {
+		return err
+	}
+
+	pubkey, ok, err := s.stored(account)
+	if err != nil {
+		return err
+	}
+
+	if !ok {
+		xmssSeed, err := erc8517.XMSSSeed(accountSeed)
+		if err != nil {
+			return err
+		}
+
+		key, err := s.buildOn(ctx, builder, xmssSeed, account)
+		if err != nil {
+			return err
+		}
+
+		pubkey = key.PublicKey
+
+		if pubkey == [pubkeySize]byte{} {
+			// A zero public key marks an account without a key in the key file.
+			return errors.New("the leanXMSS key has a zero public key")
+		}
+
+		// The range of the cache after its nodes, and the public key last: an account
+		// that has its public key is complete.
+		if s.caches != nil {
+			if err := s.caches.WriteAt(account, 0, key.Cache[:cacheHeaderSize]); err != nil {
+				return err
+			}
+		}
+
+		if err := s.keys.WriteAt(account, 0, pubkey[:]); err != nil {
+			return err
+		}
+	}
+
+	if !s.cfg.Keystores {
+		return nil
+	}
+
+	path := erc8517.AccountPath(s.cfg.ChainID, s.cfg.Role, account)
+
+	return writeKeystore(s.cfg.OutDir, accountSeed, pubkey, path)
+}
+
+// buildOn hashes the nodes of the cache of the key of an xmss seed on builder and the
+// levels above them. The nodes are written to the tree cache of the account as they
+// come, and the nodes an earlier run wrote there are not hashed again.
+func (s *xmssStage) buildOn(
+	ctx context.Context, builder xmss.Builder, xmssSeed [32]byte, account uint64,
+) (xmss.Key, error) {
+	tree, err := xmss.NewTree(xmssSeed, s.cfg.Leaves)
+	if err != nil {
+		return xmss.Key{}, err
+	}
+
+	first, count := tree.CacheNodes()
+	nodes := make([]xmss.Node, count)
+
+	if s.caches != nil {
+		stored, err := s.caches.ReadAt(account, cacheHeaderSize, count*xmss.NodeSize)
+		if err != nil {
+			return xmss.Key{}, err
+		}
+
+		for i := range nodes {
+			copy(nodes[i][:], stored[i*xmss.NodeSize:])
+		}
+	}
+
+	hashed := 0
+
+	for i := range nodes {
+		if nodes[i] != (xmss.Node{}) {
+			hashed++
+		}
+	}
+
+	progress := 100 * hashed / count
+
+	if hashed > 0 {
+		s.log.Infof("leanXMSS key of account %d: continued at %d%%, %d of %d nodes are stored",
+			account, progress, hashed, count)
+	}
+
+	emit := func(at uint32, run []xmss.Node) error {
+		copy(nodes[at-first:], run)
+
+		if s.caches != nil {
+			data := make([]byte, 0, len(run)*xmss.NodeSize)
+			for i := range run {
+				data = append(data, run[i][:]...)
+			}
+
+			offset := cacheHeaderSize + int(at-first)*xmss.NodeSize
+			if err := s.caches.WriteAt(account, offset, data); err != nil {
+				return err
+			}
+		}
+
+		hashed += len(run)
+
+		if now := 100 * hashed / count; now/buildProgressStep > progress/buildProgressStep && now < 100 {
+			s.log.Infof("leanXMSS key of account %d: %d%%", account, now)
+		}
+
+		progress = 100 * hashed / count
+
+		return nil
+	}
+
+	// A node that is all zero is one that is not stored: the missing runs.
+	for start := 0; start < count; {
+		if nodes[start] != (xmss.Node{}) {
+			start++
+
+			continue
+		}
+
+		end := start + 1
+		for end < count && nodes[end] == (xmss.Node{}) {
+			end++
+		}
+
+		if err := builder.Nodes(ctx, tree, first+uint32(start), end-start, emit); err != nil {
+			return xmss.Key{}, err
+		}
+
+		start = end
+	}
+
+	return tree.Key(nodes)
+}
+
+// runLeanVM builds the keys with leanVM, Config.MaxParallel at a time. When ctx is cancelled it starts no
 // other key and returns ctx.Err() at once. The keys in the making are given up: leanVM
 // builds a key in one call that cannot be stopped, which takes hours for the full
 // range, so their goroutines end with their builds or with the process.
-func (s *xmssStage) run(ctx context.Context) error {
+func (s *xmssStage) runLeanVM(ctx context.Context) error {
 	count := s.cfg.AccountMax - s.cfg.AccountMin
 
 	g, gctx := errgroup.WithContext(ctx)

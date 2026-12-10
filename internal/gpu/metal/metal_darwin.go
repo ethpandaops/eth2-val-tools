@@ -22,6 +22,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu"
+	"github.com/ethpandaops/eth2-val-tools/internal/gpu/kernel"
 )
 
 // DefaultSubtreeHeight is the subtree height of a worker opened without one: a
@@ -36,11 +37,28 @@ const (
 	errorSize = 4096
 )
 
-// shaderSource is the shader without the definition of SUBH, the subtree height,
-// which is prepended when a device is opened.
+// shaderSource is the shader of the VRF tree without the definition of SUBH, the
+// subtree height, which is prepended when a device is opened.
 //
 //go:embed vrf.metal
 var shaderSource string
+
+// The shader of the tree of a leanXMSS key is xmss.h of the kernel package between a
+// prelude, which gives it the keccak_f of the VRF shader, and the entry points.
+var (
+	//go:embed xmss_prelude.metal
+	xmssPreludeSource string
+
+	//go:embed xmss_entry.metal
+	xmssEntrySource string
+)
+
+// librarySource is the source of the Metal library of a worker with the given subtree
+// height: the VRF shader, then the leanXMSS shader.
+func librarySource(subtreeHeight int) string {
+	return fmt.Sprintf("#define SUBH %d\n", subtreeHeight) + shaderSource +
+		xmssPreludeSource + kernel.XMSSSource() + xmssEntrySource
+}
 
 // errClosed is returned by a worker that was closed.
 var errClosed = errors.New("the metal worker is closed")
@@ -128,7 +146,7 @@ func (d *device) Open(
 		return nil, err
 	}
 
-	source := C.CString(fmt.Sprintf("#define SUBH %d\n", subtreeHeight) + shaderSource)
+	source := C.CString(librarySource(subtreeHeight))
 	defer C.free(unsafe.Pointer(source))
 
 	var (
@@ -212,6 +230,51 @@ func (w *worker) HashTree(ctx context.Context, job gpu.TreeJob) (*gpu.TreeResult
 	}
 
 	return resultFromLanes(words, job.Count)
+}
+
+// HashXMSS implements gpu.Worker. The context is checked before the job is handed to
+// the device; a job that runs is not interrupted.
+func (w *worker) HashXMSS(ctx context.Context, job gpu.XMSSJob) (*gpu.XMSSResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	layout, err := gpu.NewXMSSLayout(job)
+	if err != nil {
+		return nil, err
+	}
+
+	key := job.Key
+	lanes := make([]uint64, gpu.XMSSNodeLanes*job.Count)
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.handle == nil {
+		return nil, errClosed
+	}
+
+	// The job may have waited for another one.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	var errMsg [errorSize]C.char
+
+	if C.pqvrf_metal_xmss(w.handle, (*C.uint64_t)(unsafe.Pointer(&key[0])),
+		C.uint32_t(layout.FirstSubtree), C.uint64_t(layout.Count),
+		(*C.uint64_t)(unsafe.Pointer(&lanes[0])), &errMsg[0], C.int(len(errMsg))) != 0 {
+		return nil, fmt.Errorf("%s failed to hash the leanXMSS nodes: %s",
+			w.info.ID(), C.GoString(&errMsg[0]))
+	}
+
+	result := &gpu.XMSSResult{Nodes: make([]gpu.XMSSNode, job.Count)}
+
+	for i := range result.Nodes {
+		result.Nodes[i] = gpu.XMSSNodeFromLanes(lanes[i*gpu.XMSSNodeLanes:])
+	}
+
+	return result, nil
 }
 
 // Close implements gpu.Worker. It releases the device objects once; further calls

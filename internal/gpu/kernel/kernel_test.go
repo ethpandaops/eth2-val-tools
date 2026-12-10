@@ -30,7 +30,7 @@ func TestCUDAImage(t *testing.T) {
 	require.Greater(t, len(image), 4)
 	require.Equal(t, []byte{0x50, 0xed, 0x55, 0xba}, image[:4])
 
-	for _, entry := range []string{EntrySubtree, EntryReduce} {
+	for _, entry := range []string{EntrySubtree, EntryReduce, EntryXMSSLeaves, EntryXMSSReduce} {
 		assert.Truef(t, bytes.Contains(image, []byte(entry)), "entry point %q is in the image", entry)
 	}
 
@@ -42,7 +42,7 @@ func TestCUDAImage(t *testing.T) {
 
 func TestOpenCLSources(t *testing.T) {
 	sources := OpenCLSources()
-	require.Len(t, sources, 3)
+	require.Len(t, sources, 4)
 
 	tests := []struct {
 		name     string
@@ -60,9 +60,17 @@ func TestOpenCLSources(t *testing.T) {
 			contains: []string{"void keccak_f(", "void leaf(", "void pair(", "void subtree_root("},
 		},
 		{
-			name:     "vrf.cl",
+			name:     "xmss.h",
 			source:   sources[2],
-			contains: []string{"__kernel void " + EntrySubtree, "__kernel void " + EntryReduce},
+			contains: []string{"void xmss_prefix(", "void xmss_leaf(", "void xmss_node("},
+		},
+		{
+			name:   "vrf.cl",
+			source: sources[3],
+			contains: []string{
+				"__kernel void " + EntrySubtree + "(", "__kernel void " + EntryReduce + "(",
+				"__kernel void " + EntryXMSSLeaves + "(", "__kernel void " + EntryXMSSReduce + "(",
+			},
 		},
 	}
 

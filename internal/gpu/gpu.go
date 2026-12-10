@@ -1,11 +1,11 @@
-// Package gpu defines the contract between the VRF tree hashing code and the GPU
-// backends (Metal, CUDA, OpenCL), and the registry that turns a --gpu selector into
-// devices.
+// Package gpu defines the contract between the key hashing code and the GPU backends
+// (Metal, CUDA, OpenCL), and the registry that turns a --gpu selector into devices.
 //
-// The contract is expressed in plain keccak lanes and 36-byte nodes: a backend gets
-// the absorbed VRF_SECRET block of secret batch 0 and a run of nodes of one layer of
-// the tree, and returns these nodes. The caller verifies them on the CPU and hashes
-// the levels above them.
+// The contract is expressed in plain keccak lanes and nodes. For a VRF tree a backend
+// gets the absorbed VRF_SECRET block of secret batch 0 and a run of 36-byte nodes of
+// one layer of the tree, for a leanXMSS key the public parameter and the seed of the
+// key and a run of 18-byte nodes of level 10 of its tree. It returns these nodes. The
+// caller verifies them on the CPU and hashes the levels above them.
 package gpu
 
 import (
@@ -46,6 +46,27 @@ const (
 // Node is a node of a VRF tree.
 type Node = [NodeSize]byte
 
+const (
+	// XMSSNodeSize is the size of a node of the tree of a leanXMSS key in bytes.
+	XMSSNodeSize = 18
+	// XMSSNodeLanes is the number of 64-bit lanes a device holds such a node in: the
+	// node in little-endian order, and 6 zero bytes at the end of the last lane.
+	XMSSNodeLanes = 3
+	// XMSSNodeBufferSize is the size in bytes of such a node in a device buffer.
+	XMSSNodeBufferSize = 8 * XMSSNodeLanes
+	// XMSSNodeLevel is the level of the nodes of an XMSSJob: each has 2^10 leaves,
+	// one-time keys, below it.
+	XMSSNodeLevel = 10
+	// XMSSLayerNodes is the number of nodes of that level of the tree of 2^32 leaves.
+	XMSSLayerNodes = 1 << 22
+	// MaxXMSSNodes is the highest number of nodes of an XMSSJob: 2^22 leaves, a
+	// buffer of 201 MiB.
+	MaxXMSSNodes = 1 << 12
+)
+
+// XMSSNode is a node of the tree of a leanXMSS key.
+type XMSSNode = [XMSSNodeSize]byte
+
 // Info describes a device.
 type Info struct {
 	Backend Backend
@@ -82,8 +103,24 @@ type TreeResult struct {
 	Nodes []Node
 }
 
-// Worker hashes layers of VRF trees on one opened device. HashTree calls on one worker are
-// safe from several goroutines and run one after the other.
+// XMSSJob asks for Count nodes of level 10 of the tree of a leanXMSS key, from the node
+// with the index First on: the roots of the subtrees over the leaves First<<10 to
+// (First+Count)<<10 - 1, all of which are leaves of the key. Key holds the 18-byte
+// public parameter of the key in lanes 0 to 2 and its 32-byte seed in lanes 3 to 6,
+// little endian (see xmss.Tree.KernelKey).
+type XMSSJob struct {
+	Key   [7]uint64
+	First uint32
+	Count int
+}
+
+// XMSSResult is the answer to an XMSSJob: its Count nodes in order.
+type XMSSResult struct {
+	Nodes []XMSSNode
+}
+
+// Worker hashes layers of VRF trees and of leanXMSS keys on one opened device. Calls on
+// one worker are safe from several goroutines and run one after the other.
 type Worker interface {
 	// Info describes the device the worker runs on.
 	Info() Info
@@ -92,6 +129,9 @@ type Worker interface {
 	// HashTree hashes the nodes of job, whose Height is at least SubtreeHeight. It
 	// returns ctx.Err() when ctx is cancelled, and the worker stays usable afterwards.
 	HashTree(ctx context.Context, job TreeJob) (*TreeResult, error)
+	// HashXMSS hashes the nodes of job. It returns ctx.Err() when ctx is cancelled,
+	// and the worker stays usable afterwards.
+	HashXMSS(ctx context.Context, job XMSSJob) (*XMSSResult, error)
 	// Close releases the device. No call is allowed after it.
 	Close() error
 }
@@ -176,6 +216,34 @@ func NewLayout(job TreeJob, subtreeHeight int) (Layout, error) {
 	return layout, nil
 }
 
+// NewXMSSLayout validates job and lays its node buffer out: the leaves of the job are
+// level 0, with a subtree height of 0, and the nodes of the job level 10. FirstSubtree
+// is the index of the first leaf.
+func NewXMSSLayout(job XMSSJob) (Layout, error) {
+	if job.Count < 1 || job.Count > MaxXMSSNodes {
+		return Layout{}, fmt.Errorf("invalid number of leanXMSS nodes %d: must be between 1 and %d",
+			job.Count, MaxXMSSNodes)
+	}
+
+	if job.First >= XMSSLayerNodes || uint32(job.Count) > XMSSLayerNodes-job.First {
+		return Layout{}, fmt.Errorf(
+			"invalid leanXMSS nodes: %d from node %d on, level %d has %d",
+			job.Count, job.First, XMSSNodeLevel, XMSSLayerNodes)
+	}
+
+	layout := Layout{
+		FirstSubtree: job.First << XMSSNodeLevel,
+		Offsets:      make([]uint64, XMSSNodeLevel+1),
+		Count:        uint64(job.Count),
+	}
+
+	for k := 1; k <= XMSSNodeLevel; k++ {
+		layout.Offsets[k] = layout.Offsets[k-1] + layout.Count<<(XMSSNodeLevel-k+1)
+	}
+
+	return layout, nil
+}
+
 // Top is the number of levels above level 0.
 func (l Layout) Top() int {
 	return len(l.Offsets) - 1
@@ -206,6 +274,10 @@ type Part struct {
 // launch takes at least as long as one kernel thread needs for its subtree, however
 // few threads it has, so a job is only split when its parts stay well above that.
 const MinPartSubtrees = 1 << 14
+
+// MinPartXMSSLeaves is the smallest number of leaves of a leanXMSS key worth a launch of
+// their own: a thread hashes one leaf, which is much less than a subtree of a VRF tree.
+const MinPartXMSSLeaves = 1 << 18
 
 // Parts splits the subtrees of level 0 into at most n launches of at least minSize
 // subtrees, which bounds the time of one launch and lets a job stop between them. A
@@ -246,6 +318,35 @@ func NodesFromBuffer(buffer []byte) []Node {
 
 	for i := range nodes {
 		copy(nodes[i][:], buffer[i*NodeBufferSize:])
+	}
+
+	return nodes
+}
+
+// XMSSNodeFromLanes returns the leanXMSS node a device holds in the first
+// XMSSNodeLanes lanes.
+func XMSSNodeFromLanes(lanes []uint64) XMSSNode {
+	var (
+		buffer [XMSSNodeBufferSize]byte
+		node   XMSSNode
+	)
+
+	for i, lane := range lanes[:XMSSNodeLanes] {
+		binary.LittleEndian.PutUint64(buffer[8*i:], lane)
+	}
+
+	copy(node[:], buffer[:])
+
+	return node
+}
+
+// XMSSNodesFromBuffer returns the leanXMSS nodes a device buffer holds:
+// XMSSNodeBufferSize bytes each, the node first.
+func XMSSNodesFromBuffer(buffer []byte) []XMSSNode {
+	nodes := make([]XMSSNode, len(buffer)/XMSSNodeBufferSize)
+
+	for i := range nodes {
+		copy(nodes[i][:], buffer[i*XMSSNodeBufferSize:])
 	}
 
 	return nodes

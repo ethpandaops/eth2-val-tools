@@ -13,7 +13,9 @@ import (
 
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu"
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu/gputest"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/vrf"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq/xmss"
 )
 
 var referenceInfo = gpu.Info{
@@ -174,6 +176,44 @@ func TestReferenceWorkerConcurrent(t *testing.T) {
 	}
 
 	require.NoError(t, worker.Close())
+}
+
+// TestReferenceWorkerXMSS checks the nodes of a leanXMSS job against the tree of the
+// key, node by node.
+func TestReferenceWorkerXMSS(t *testing.T) {
+	ctx := t.Context()
+	leaves := pq.Range{First: 1000, Last: 5000}
+
+	tree, err := xmss.NewTree(testSeed(t), leaves)
+	require.NoError(t, err)
+
+	worker := gputest.NewReferenceWorker(referenceInfo, 10)
+	job := gpu.XMSSJob{Key: tree.KernelKey(), First: 1, Count: 3}
+
+	result, err := worker.HashXMSS(ctx, job)
+	require.NoError(t, err)
+	require.Len(t, result.Nodes, 3)
+
+	// The nodes 1 to 3 have all their leaves in the range: they are the key's.
+	for i, node := range result.Nodes {
+		want, err := tree.Node(xmss.CacheLevel, 1+uint32(i))
+		require.NoError(t, err)
+		assert.Equal(t, want, node, "node %d", i)
+	}
+
+	_, err = worker.HashXMSS(ctx, gpu.XMSSJob{Key: tree.KernelKey()})
+	require.ErrorContains(t, err, "invalid number of leanXMSS nodes 0")
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	_, err = worker.HashXMSS(cancelled, job)
+	require.ErrorIs(t, err, context.Canceled)
+
+	require.NoError(t, worker.Close())
+
+	_, err = worker.HashXMSS(ctx, job)
+	require.ErrorContains(t, err, "closed")
 }
 
 func TestReferenceDevice(t *testing.T) {

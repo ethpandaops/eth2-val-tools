@@ -14,6 +14,7 @@ import (
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu/gputest"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/vrf"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq/xmss"
 )
 
 func metalLog() logrus.FieldLogger {
@@ -85,6 +86,16 @@ func TestShaderSource(t *testing.T) {
 	require.Contains(t, shaderSource, "uint lvl[SUBH][10];")
 	require.Contains(t, shaderSource, "kernel void subtree(")
 	require.Contains(t, shaderSource, "kernel void reduce(")
+
+	// The library is the VRF shader, then xmss.h between its prelude and its entry
+	// points, which define what xmss.h needs and use what it defines.
+	library := librarySource(12)
+	require.True(t, strings.HasPrefix(library, "#define SUBH 12\n#include <metal_stdlib>\n"))
+	require.Less(t, strings.Index(library, "#define PQVRF_PTR thread"),
+		strings.Index(library, "PQVRF_FN void xmss_leaf("))
+	require.Less(t, strings.Index(library, "PQVRF_FN void xmss_node("),
+		strings.Index(library, "kernel void xmss_leaves("))
+	require.Contains(t, library, "kernel void xmss_reduce(")
 }
 
 func TestConformance(t *testing.T) {
@@ -275,4 +286,77 @@ func TestClose(t *testing.T) {
 	unused, err := device.Open(t.Context(), metalLog(), gpu.Options{})
 	require.NoError(t, err)
 	require.NoError(t, unused.Close())
+}
+
+// TestHashXMSS hashes nodes of leanXMSS keys and compares them with the reference
+// worker's, which hashes them with the tree of the xmss package.
+func TestHashXMSS(t *testing.T) {
+	device := metalDevices(t)[0]
+
+	worker, err := device.Open(t.Context(), metalLog(), gpu.Options{})
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = worker.Close() })
+
+	reference := gputest.NewReferenceWorker(worker.Info(), worker.SubtreeHeight())
+
+	tests := []struct {
+		name   string
+		leaves pq.Range
+		first  uint32
+		count  int
+	}{
+		{"first node", pq.FullRange, 0, 1},
+		{"nodes in the middle of the tree", pq.FullRange, 0x2a5c37, 3},
+		{"last nodes of the tree", pq.FullRange, 1<<22 - 2, 2},
+		{"pruned key", pq.Range{First: 5000, Last: 1 << 20}, 5, 4},
+		{"the same buffer again", pq.Range{First: 5000, Last: 1 << 20}, 100, 4},
+		{"leaves in several dispatches", pq.FullRange, 1 << 21, 600},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tree, err := xmss.NewTree(lanesSeed(t), test.leaves)
+			require.NoError(t, err)
+
+			job := gpu.XMSSJob{Key: tree.KernelKey(), First: test.first, Count: test.count}
+
+			got, err := worker.HashXMSS(t.Context(), job)
+			require.NoError(t, err)
+			require.Len(t, got.Nodes, test.count)
+
+			// The reference hashes a node in 60 ms: the nodes at the ends and in the
+			// middle of a large job.
+			for _, i := range []int{0, test.count / 2, test.count - 1} {
+				want, err := reference.HashXMSS(t.Context(),
+					gpu.XMSSJob{Key: job.Key, First: test.first + uint32(i), Count: 1})
+				require.NoError(t, err)
+				require.Equal(t, want.Nodes[0], got.Nodes[i], "node %d", i)
+			}
+		})
+	}
+
+	for _, job := range []gpu.XMSSJob{
+		{}, {Count: -1}, {Count: gpu.MaxXMSSNodes + 1}, {First: 1 << 22, Count: 1},
+		{First: 1<<22 - 1, Count: 2},
+	} {
+		result, err := worker.HashXMSS(t.Context(), job)
+		require.ErrorContains(t, err, "leanXMSS nodes")
+		require.Nil(t, result)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	result, err := worker.HashXMSS(ctx, gpu.XMSSJob{Count: 1})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, result)
+
+	// Trees and leanXMSS keys are hashed by one worker in turn.
+	requireKey(t, worker, lanesSeed(t), pq.Range{Last: 1<<20 - 1})
+
+	require.NoError(t, worker.Close())
+
+	_, err = worker.HashXMSS(t.Context(), gpu.XMSSJob{Count: 1})
+	require.ErrorIs(t, err, errClosed)
 }
