@@ -36,6 +36,10 @@ const (
 	// smallKeysPerBuilder is the number of keys a builder hashes at a time when a key
 	// is one job of a GPU: the GPU hashes one while the CPU checks the others.
 	smallKeysPerBuilder = 4
+	// journalNodes is the number of nodes of the tree cache of a key from which on a
+	// key that is hashed on a GPU is continued after a stop: a key of more than one
+	// job. A smaller key is hashed again in less time than its nodes take to commit.
+	journalNodes = gpu.MaxXMSSNodes + 1
 	// buildProgressStep is the share of a key, in percent, between two progress lines
 	// of a key of many jobs.
 	buildProgressStep = 10
@@ -48,13 +52,17 @@ const (
 //
 // Without builders the keys are built by leanVM on the CPU, each in one call. With
 // builders, GPUs, the nodes of the cache of a key are hashed in jobs and written to the
-// tree cache as they come: a key that was stopped is continued where it stopped.
+// tree cache as they come: a key of many jobs that was stopped is continued where it
+// stopped, see journal.
 type xmssStage struct {
 	log      logrus.FieldLogger
 	cfg      Config
 	keys     *recordFile
 	caches   *recordFile    // nil without Config.XMSSCache
 	builders []xmss.Builder // none: leanVM builds the keys
+	// journalNodes is the number of nodes of the tree cache of a key from which on
+	// the key is continued after a stop.
+	journalNodes int
 }
 
 // run builds the keys.
@@ -168,6 +176,21 @@ func (s *xmssStage) generateOn(ctx context.Context, builder xmss.Builder, accoun
 		if err := s.keys.WriteAt(account, 0, pubkey[:]); err != nil {
 			return err
 		}
+
+		// The public key is committed before the journal goes: a key that took long is
+		// either done or continued, whenever the run ends.
+		if s.journaled() {
+			if err := errors.Join(s.caches.Sync(), s.keys.Sync()); err != nil {
+				return err
+			}
+		}
+	}
+
+	// The journal is of no use once the key is done.
+	if s.journaled() {
+		if err := removeJournal(journalPath(s.caches, account)); err != nil {
+			return err
+		}
 	}
 
 	if !s.cfg.Keystores {
@@ -179,12 +202,21 @@ func (s *xmssStage) generateOn(ctx context.Context, builder xmss.Builder, accoun
 	return writeKeystore(s.cfg.OutDir, accountSeed, pubkey, path)
 }
 
+// journaled reports whether the keys of the stage are continued after a stop: keys of
+// many jobs, with a tree cache to continue from.
+func (s *xmssStage) journaled() bool {
+	_, count := xmss.CacheNodes(s.cfg.Leaves)
+
+	return s.caches != nil && count >= s.journalNodes
+}
+
 // buildOn hashes the nodes of the cache of the key of an xmss seed on builder and the
 // levels above them. The nodes are written to the tree cache of the account as they
-// come, and the nodes an earlier run wrote there are not hashed again.
+// come. Those of a key of many jobs are committed and named in the journal of the
+// account, and the runs an earlier run left there are not hashed again.
 func (s *xmssStage) buildOn(
 	ctx context.Context, builder xmss.Builder, xmssSeed [32]byte, account uint64,
-) (xmss.Key, error) {
+) (key xmss.Key, err error) {
 	tree, err := xmss.NewTree(xmssSeed, s.cfg.Leaves)
 	if err != nil {
 		return xmss.Key{}, err
@@ -192,22 +224,33 @@ func (s *xmssStage) buildOn(
 
 	first, count := tree.CacheNodes()
 	nodes := make([]xmss.Node, count)
+	have := make([]bool, count)
 
-	if s.caches != nil {
+	var log *journal
+
+	if s.journaled() {
+		if log, err = openJournal(journalPath(s.caches, account)); err != nil {
+			return xmss.Key{}, err
+		}
+
+		defer func() {
+			err = errors.Join(err, log.close())
+		}()
+
 		stored, err := s.caches.ReadAt(account, cacheHeaderSize, count*xmss.NodeSize)
 		if err != nil {
 			return xmss.Key{}, err
 		}
 
-		for i := range nodes {
-			copy(nodes[i][:], stored[i*xmss.NodeSize:])
+		if have, err = log.load(first, stored, nodes); err != nil {
+			return xmss.Key{}, err
 		}
 	}
 
 	hashed := 0
 
-	for i := range nodes {
-		if nodes[i] != (xmss.Node{}) {
+	for _, ok := range have {
+		if ok {
 			hashed++
 		}
 	}
@@ -223,13 +266,19 @@ func (s *xmssStage) buildOn(
 		copy(nodes[at-first:], run)
 
 		if s.caches != nil {
-			data := make([]byte, 0, len(run)*xmss.NodeSize)
-			for i := range run {
-				data = append(data, run[i][:]...)
+			offset := cacheHeaderSize + int(at-first)*xmss.NodeSize
+			if err := s.caches.WriteAt(account, offset, nodeBytes(run)); err != nil {
+				return err
+			}
+		}
+
+		if log != nil {
+			// The nodes are committed before the journal names them.
+			if err := s.caches.Sync(); err != nil {
+				return err
 			}
 
-			offset := cacheHeaderSize + int(at-first)*xmss.NodeSize
-			if err := s.caches.WriteAt(account, offset, data); err != nil {
+			if err := log.add(at, run); err != nil {
 				return err
 			}
 		}
@@ -245,16 +294,16 @@ func (s *xmssStage) buildOn(
 		return nil
 	}
 
-	// A node that is all zero is one that is not stored: the missing runs.
+	// The runs of nodes that are not stored.
 	for start := 0; start < count; {
-		if nodes[start] != (xmss.Node{}) {
+		if have[start] {
 			start++
 
 			continue
 		}
 
 		end := start + 1
-		for end < count && nodes[end] == (xmss.Node{}) {
+		for end < count && !have[end] {
 			end++
 		}
 

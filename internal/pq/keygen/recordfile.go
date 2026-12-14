@@ -128,6 +128,16 @@ func (r *recordFile) Grow(records uint64) error {
 	return r.f.Truncate(size)
 }
 
+// Sync commits what was written to the file to its storage.
+func (r *recordFile) Sync() error {
+	return r.f.Sync()
+}
+
+// Name is the path the file was opened with.
+func (r *recordFile) Name() string {
+	return r.f.Name()
+}
+
 // Close closes the file.
 func (r *recordFile) Close() error {
 	return r.f.Close()

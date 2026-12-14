@@ -284,9 +284,9 @@ A key is built over a range: `--xmss-leaves` is the range of leaves a leanXMSS k
 
 So the ranges are parameters of the network, like the chain ID: every tool and every client has to use the same ones, and the genesis holds the public keys and roots of exactly these ranges. Neither flag has a default. `--vrf-slots` is not needed for builders and with `--vrf=false`.
 
-The ranges of a run are written to `<name>.json` next to the key files. A run into a directory that holds keys over other ranges fails: use another `--out-loc`.
+The ranges of a run are written to `<name>.json` next to the key files. A run into a directory that holds keys over other ranges fails, and so does a run into a directory with key files of an earlier version of the tool, which have no `<name>.json`: use another `--out-loc`.
 
-A run that is stopped can be started again with the same `--out-loc` and the same ranges: finished leanXMSS keys, VRF keys and keystores are kept. A leanXMSS key that a GPU was hashing when the run stopped is continued where it stopped: the nodes of its tree cache are written to `<name>.xmss` as they are hashed, 4096 at a time, which needs `--xmss-cache`. A VRF key, and a leanXMSS key that leanVM was building, is made again from the start. `--vrf=false` skips the VRF keys. Builders have no VRF key.
+A run that is stopped can be started again with the same `--out-loc` and the same ranges: finished leanXMSS keys, VRF keys and keystores are kept. A leanXMSS key of more than 4096 nodes (`2^22` leaves) that a GPU was hashing when the run stopped is continued where it stopped: the nodes of its tree cache are written to `<name>.xmss` as they are hashed, 4096 at a time, which needs `--xmss-cache`. Each such run of nodes is committed to storage and then named, with its hash, in a journal next to the tree caches, `<name>.xmss.<account>.part`, and only the runs the journal names are taken from the cache: a write that a crash tore is hashed again. The journal is removed when the key is done. A VRF key, and a leanXMSS key that leanVM was building, is made again from the start. `--vrf=false` skips the VRF keys. Builders have no VRF key.
 
 Both keys are hashed on the GPUs of the machine when it has any, see [GPU](#gpu). `--gpu` is `auto` by default and falls back to the CPU, where the VRF keys are hashed on all cores and the leanXMSS keys are built by leanVM, `--max-parallel` at a time.
 
@@ -374,7 +374,7 @@ Creates the requests of [EIP-8483](https://eips.ethereum.org/EIPS/eip-8483), wit
 
 For every account it signs the proof of possession the contract checks with the leanXMSS key of the account: a leanXMSS signature at leaf 0 of `keccak256(domain | uint256(chain_id) | bls_pubkey | xmss_pubkey) | 0x00000000`, with `domain = keccak256("leanXMSS registration proof of possession v1")`. The BLS public key is the signing key of the same account index of `--bls-mnemonic`, as [`pubkeys`](#pubkeys) lists it.
 
-Leaf 0 signs the proof of possession and nothing else: a leaf that signs two messages reveals the key. The same account on the same chain always gives the same request.
+Leaf 0 signs the proof of possession and nothing else: a leaf that signs two different messages reveals the key. The same account on the same chain with the same BLS key always gives the same request, which is the same signature. A request for another BLS key is another message at leaf 0: **never register one post-quantum key for two BLS keys.** The tool keeps no record of what a key has signed, and warns when `--bls-mnemonic` is given.
 
 The keys come from one of two places:
 

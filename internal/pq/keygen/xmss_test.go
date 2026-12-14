@@ -3,6 +3,7 @@ package keygen
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -227,6 +228,9 @@ type xmssStageRun struct {
 	cfg Config
 	// builders hash the keys; without one leanVM builds them.
 	builders []xmss.Builder
+	// journalNodes is the number of nodes from which on a key is continued after a
+	// stop; 0 is the number of the generator.
+	journalNodes int
 }
 
 func (r xmssStageRun) keyPath() string {
@@ -244,7 +248,13 @@ func (r xmssStageRun) run(ctx context.Context, t *testing.T) (*logrustest.Hook, 
 	require.NoError(t, err)
 
 	log, hook := logrustest.NewNullLogger()
-	stage := &xmssStage{log: log, cfg: r.cfg, keys: keys, builders: r.builders}
+	stage := &xmssStage{
+		log: log, cfg: r.cfg, keys: keys, builders: r.builders, journalNodes: r.journalNodes,
+	}
+
+	if stage.journalNodes == 0 {
+		stage.journalNodes = journalNodes
+	}
 
 	if r.cfg.XMSSCache {
 		stage.caches, err = openRecordFile(r.cachePath(), xmss.CacheSize(r.cfg.Leaves))
@@ -646,12 +656,14 @@ func TestXMSSStageBuilders(t *testing.T) {
 
 	ctx := context.Background()
 
-	for _, leaves := range []pq.Range{testLeaves, {First: 0, Last: 2047}, {First: 100, Last: 3000}} {
+	// A key without a whole node of the cache, one of one whole node, and one of a
+	// whole node between two the range cuts.
+	for _, leaves := range []pq.Range{testLeaves, {First: 0, Last: 1023}, {First: 1020, Last: 2050}} {
 		t.Run(leaves.String(), func(t *testing.T) {
 			config := func() Config {
 				return Config{
 					Seed: testSeed(), ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 1,
-					AccountMax: 4, OutDir: keystoreDir(t), Leaves: leaves, Keystores: true,
+					AccountMax: 3, OutDir: keystoreDir(t), Leaves: leaves, Keystores: true,
 					XMSSCache: true, MaxParallel: 2,
 				}
 			}
@@ -671,11 +683,11 @@ func TestXMSSStageBuilders(t *testing.T) {
 
 			assert.Equal(t, readFile(t, leanVM.keyPath()), readFile(t, built.keyPath()))
 			assert.Equal(t, readFile(t, leanVM.cachePath()), readFile(t, built.cachePath()))
-			assert.Equal(t, []string{"leanXMSS public key 3/3"}, messages(hook, "leanXMSS public key"))
+			assert.Equal(t, []string{"leanXMSS public key 2/2"}, messages(hook, "leanXMSS public key"))
 
 			// Every account has its keystore.
 			keys := readFile(t, built.keyPath())
-			for account := 1; account < 4; account++ {
+			for account := 1; account < 3; account++ {
 				pubkey := hex.EncodeToString(keys[account*KeyRecordSize:][:36])
 				assert.FileExists(t, filepath.Join(built.cfg.OutDir, "keys", "0x"+pubkey,
 					"voting-keystore.json"))
@@ -694,13 +706,11 @@ func TestXMSSStageBuilders(t *testing.T) {
 }
 
 // TestXMSSStageBuildersResume stops a key between two of its nodes and continues it:
-// the nodes that are stored are not hashed again.
+// the nodes the journal of the key names, and no others, are not hashed again.
 func TestXMSSStageBuildersResume(t *testing.T) {
-	leaves := pq.Range{First: 0, Last: 4095} // 4 nodes
-	cfg := Config{
-		Seed: testSeed(), ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 0, AccountMax: 1,
-		OutDir: keystoreDir(t), Leaves: leaves, XMSSCache: true, MaxParallel: 1,
-	}
+	// 3 nodes of the cache, of which the first and the last have a few leaves of the
+	// range and are hashed in no time.
+	leaves := pq.Range{First: 1020, Last: 2050}
 
 	seeds, err := erc8517.Derive(testSeed(), 1, erc8517.RoleValidator, 0)
 	require.NoError(t, err)
@@ -708,61 +718,152 @@ func TestXMSSStageBuildersResume(t *testing.T) {
 	want, err := xmss.ComputeKey(context.Background(), seeds.XMSS, leaves)
 	require.NoError(t, err)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// stoppedRun is a run of account 0, with keys that are continued from journalFrom
+	// nodes on, that was stopped when two of the three nodes were hashed.
+	stoppedRun := func(t *testing.T, journalFrom int) xmssStageRun {
+		t.Helper()
 
-	stopped := &recordingBuilder{name: "gpu", stopAfter: 2, stop: cancel}
-	stage := xmssStageRun{cfg: cfg, builders: []xmss.Builder{stopped}}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 
-	hook, err := stage.run(ctx, t)
-	require.Equal(t, context.Canceled, err)
-	assert.Empty(t, messages(hook, "leanXMSS public key"))
+		stage := xmssStageRun{
+			cfg: Config{
+				Seed: testSeed(), ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 0,
+				AccountMax: 1, OutDir: keystoreDir(t), Leaves: leaves, XMSSCache: true,
+				MaxParallel: 1,
+			},
+			builders:     []xmss.Builder{&recordingBuilder{name: "gpu", stopAfter: 2, stop: cancel}},
+			journalNodes: journalFrom,
+		}
 
-	// The two nodes that were hashed are stored, the public key is not.
-	assert.Empty(t, readFile(t, stage.keyPath()))
+		hook, err := stage.run(ctx, t)
+		require.Equal(t, context.Canceled, err)
+		assert.Empty(t, messages(hook, "leanXMSS public key"))
 
-	caches := readFile(t, stage.cachePath())
-	require.Len(t, caches, 8+2*18)
-	assert.Equal(t, want.Cache[8:8+2*18], caches[8:])
+		// The two nodes that were hashed are stored, the public key is not.
+		assert.Empty(t, readFile(t, stage.keyPath()))
 
-	// The second run hashes the two nodes that are missing.
-	resumed := &recordingBuilder{name: "gpu"}
-	stage.builders = []xmss.Builder{resumed}
+		caches := readFile(t, stage.cachePath())
+		require.Len(t, caches, 8+2*18)
+		assert.Equal(t, want.Cache[8:8+2*18], caches[8:])
 
-	hook, err = stage.run(context.Background(), t)
-	require.NoError(t, err)
+		return stage
+	}
 
-	assert.Equal(t, [][2]int{{2, 2}}, resumed.asked)
-	assert.Equal(t, want.PublicKey[:], readFile(t, stage.keyPath()))
-	assert.Equal(t, want.Cache, readFile(t, stage.cachePath()))
-	assert.Equal(t, []string{
-		"leanXMSS key of account 0: continued at 50%, 2 of 4 nodes are stored",
-		"leanXMSS key of account 0: 75%",
-		"leanXMSS public key 1/1",
-	}, messages(hook, "leanXMSS"))
+	// resume runs the stage again and returns the nodes it asked a builder for.
+	resume := func(t *testing.T, stage xmssStageRun) ([][2]int, *logrustest.Hook) {
+		t.Helper()
 
-	// A third run finds the key and asks for nothing.
-	idle := &recordingBuilder{name: "gpu"}
-	stage.builders = []xmss.Builder{idle}
+		builder := &recordingBuilder{name: "gpu"}
+		stage.builders = []xmss.Builder{builder}
 
-	_, err = stage.run(context.Background(), t)
-	require.NoError(t, err)
-	assert.Empty(t, idle.asked)
+		hook, err := stage.run(context.Background(), t)
+		require.NoError(t, err)
 
-	// A hole in the middle of the stored nodes is hashed alone.
-	holed := append([]byte(nil), want.Cache...)
-	clear(holed[8+18 : 8+2*18])
-	require.NoError(t, os.WriteFile(stage.cachePath(), holed, 0o644))
-	require.NoError(t, os.WriteFile(stage.keyPath(), nil, 0o644))
+		// The key is done and its journal gone.
+		assert.Equal(t, want.PublicKey[:], readFile(t, stage.keyPath()))
+		assert.Equal(t, want.Cache, readFile(t, stage.cachePath()))
+		assert.NoFileExists(t, stage.cachePath()+".0.part")
 
-	filler := &recordingBuilder{name: "gpu"}
-	stage.builders = []xmss.Builder{filler}
+		return builder.asked, hook
+	}
 
-	_, err = stage.run(context.Background(), t)
-	require.NoError(t, err)
-	assert.Equal(t, [][2]int{{1, 1}}, filler.asked)
-	assert.Equal(t, want.Cache, readFile(t, stage.cachePath()))
-	assert.Equal(t, want.PublicKey[:], readFile(t, stage.keyPath()))
+	t.Run("the nodes of the journal are not hashed again", func(t *testing.T) {
+		stage := stoppedRun(t, 1)
+
+		// A record per run of nodes: two runs of one node.
+		require.Len(t, readFile(t, stage.cachePath()+".0.part"), 2*journalRecordSize)
+
+		asked, hook := resume(t, stage)
+
+		assert.Equal(t, [][2]int{{2, 1}}, asked)
+		assert.Equal(t, []string{
+			"leanXMSS key of account 0: continued at 66%, 2 of 3 nodes are stored",
+			"leanXMSS public key 1/1",
+		}, messages(hook, "leanXMSS"))
+
+		// A third run finds the key and asks for nothing.
+		asked, _ = resume(t, stage)
+		assert.Empty(t, asked)
+	})
+
+	t.Run("a node that is not what the journal names is hashed again", func(t *testing.T) {
+		stage := stoppedRun(t, 1)
+
+		// A write of node 1 that a crash tore: half of the node is there.
+		caches := readFile(t, stage.cachePath())
+		clear(caches[8+18+9:])
+		require.NoError(t, os.WriteFile(stage.cachePath(), caches, 0o644))
+
+		asked, _ := resume(t, stage)
+		assert.Equal(t, [][2]int{{1, 2}}, asked)
+	})
+
+	t.Run("nodes without a journal are hashed again", func(t *testing.T) {
+		stage := stoppedRun(t, 1)
+		require.NoError(t, os.Remove(stage.cachePath()+".0.part"))
+
+		asked, _ := resume(t, stage)
+		assert.Equal(t, [][2]int{{0, 3}}, asked)
+	})
+
+	t.Run("a journal a crash cut short", func(t *testing.T) {
+		stage := stoppedRun(t, 1)
+		path := stage.cachePath() + ".0.part"
+
+		// Half a record at its end.
+		journal := readFile(t, path)
+		journal = append(journal, journal[:journalRecordSize/2]...)
+		require.NoError(t, os.WriteFile(path, journal, 0o644))
+
+		asked, _ := resume(t, stage)
+		assert.Equal(t, [][2]int{{2, 1}}, asked)
+	})
+
+	t.Run("records that name no nodes of the key", func(t *testing.T) {
+		stage := stoppedRun(t, 1)
+		path := stage.cachePath() + ".0.part"
+
+		// The record of node 0 with the first node 7, with no nodes, and with more
+		// nodes than the key has.
+		journal := readFile(t, path)
+		record := journal[:journalRecordSize]
+
+		for _, change := range [][2]uint32{{7, 1}, {0, 0}, {2, 2}, {0, 4}} {
+			bad := append([]byte(nil), record...)
+			binary.LittleEndian.PutUint32(bad, change[0])
+			binary.LittleEndian.PutUint32(bad[4:], change[1])
+			journal = append(journal, bad...)
+		}
+
+		require.NoError(t, os.WriteFile(path, journal, 0o644))
+
+		asked, _ := resume(t, stage)
+		assert.Equal(t, [][2]int{{2, 1}}, asked)
+	})
+
+	t.Run("a key of one job is hashed again", func(t *testing.T) {
+		// The number of the generator: a key is continued when it has more nodes than
+		// a job of a GPU.
+		stage := stoppedRun(t, 0)
+		assert.NoFileExists(t, stage.cachePath()+".0.part")
+
+		asked, hook := resume(t, stage)
+		assert.Equal(t, [][2]int{{0, 3}}, asked)
+		assert.Empty(t, messages(hook, "leanXMSS key of account 0: continued"))
+	})
+
+	t.Run("a journal that is left when the key is done is removed", func(t *testing.T) {
+		stage := stoppedRun(t, 1)
+
+		_, _ = resume(t, stage)
+
+		// The run ended after the public key was stored and before the journal went.
+		require.NoError(t, os.WriteFile(stage.cachePath()+".0.part", []byte("left"), 0o644))
+
+		asked, _ := resume(t, stage)
+		assert.Empty(t, asked)
+	})
 }
 
 func TestXMSSStageBuildersErrors(t *testing.T) {

@@ -629,6 +629,30 @@ func TestGenerateKeys(t *testing.T) {
 		assert.Equal(t, testParams, string(readFile(t, base+".json")))
 	})
 
+	t.Run("files of an earlier version", func(t *testing.T) {
+		// Key files without the parameters file, which this version always writes:
+		// their records have other sizes and are not taken for keys.
+		for _, ext := range []string{".bin", ".vrf", ".xmss"} {
+			old := t.TempDir()
+			oldBase := filepath.Join(old, testFingerprint+"-1-validator")
+
+			require.NoError(t, os.WriteFile(oldBase+ext, make([]byte, 4096), 0o644))
+
+			gen, err := New(log, validConfig(old), nil, nil)
+			require.NoError(t, err)
+
+			res, err := gen.Run(ctx)
+			require.EqualError(t, err, oldBase+ext+" is there without "+oldBase+".json: its keys "+
+				"are not those of leanVM 0.23, written by an earlier version of this tool, "+
+				"use another output directory")
+			assert.Nil(t, res)
+
+			assert.NoFileExists(t, oldBase+".json")
+			assert.Len(t, readFile(t, oldBase+ext), 4096)
+			assert.NoDirExists(t, filepath.Join(old, "keys"))
+		}
+	})
+
 	t.Run("builders", func(t *testing.T) {
 		hook.Reset()
 

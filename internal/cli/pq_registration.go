@@ -71,7 +71,9 @@ func newPQRegistrationCmd(log logrus.FieldLogger) *cobra.Command {
 		"Optional BIP-39 passphrase of the mnemonic.")
 	flags.StringVar(&opts.blsMnemonic, "bls-mnemonic", "",
 		"Mnemonic of the BLS keys the registrations are for, account by account. "+
-			"Defaults to --mnemonic without its passphrase.")
+			"Defaults to --mnemonic without its passphrase. A post-quantum key must only "+
+			"ever be registered for one BLS key: its proof of possession is signed at "+
+			"leaf 0, and two proofs for two BLS keys reveal the post-quantum key.")
 	flags.Uint64Var(&opts.chainID, "chain-id", 0,
 		"EIP-155 chain ID of the network: the chain level of the ERC-8517 paths, and the "+
 			"chain the proofs of possession are bound to.")
@@ -198,6 +200,13 @@ func runPQRegistration(
 	blsSeed, err := mnemonicSeed("bad bls mnemonic", blsWords, "")
 	if err != nil {
 		return err
+	}
+
+	if opts.blsMnemonic != "" {
+		// The tool keeps no record of what a key has signed.
+		log.Warn("the proofs of possession are signed at leaf 0 of the post-quantum keys: " +
+			"a key that has signed a proof for another BLS key is revealed by a second one, " +
+			"never register one post-quantum key for two BLS keys")
 	}
 
 	keys := &registrationKeys{}

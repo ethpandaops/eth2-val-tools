@@ -3,7 +3,7 @@ package keygen
 import (
 	"context"
 	"fmt"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -26,9 +26,13 @@ type vrfStage struct {
 
 // vrfProgress is what the hasher goroutines of one run count together.
 type vrfProgress struct {
-	begin  time.Time
-	done   atomic.Uint64 // accounts that have their root in the key file
-	hashed atomic.Uint64 // of those, the accounts whose key was hashed in this run
+	begin time.Time
+
+	// mu makes counting an account and logging it one step, so that the progress
+	// lines of several hashers come in the order of their counts.
+	mu     sync.Mutex
+	done   uint64 // accounts that have their root in the key file
+	hashed uint64 // of those, the accounts whose key was hashed in this run
 }
 
 // run hands the accounts out to one goroutine per hasher. The first error stops all
@@ -110,14 +114,20 @@ func (s *vrfStage) hashAccount(
 		return err
 	}
 
-	done := progress.done.Add(1)
+	progress.mu.Lock()
+	defer progress.mu.Unlock()
+
+	progress.done++
 
 	if hashed {
+		progress.hashed++
+
 		// Wall time over keys hashed is the time the stage needs per key with all
 		// hashers together. The accounts left need it at most: keys that were hashed
 		// in an earlier run are only read.
-		perKey := time.Since(progress.begin) / time.Duration(progress.hashed.Add(1))
-		left := s.cfg.AccountMax - s.cfg.AccountMin - min(done, s.cfg.AccountMax-s.cfg.AccountMin)
+		perKey := time.Since(progress.begin) / time.Duration(progress.hashed)
+		left := s.cfg.AccountMax - s.cfg.AccountMin -
+			min(progress.done, s.cfg.AccountMax-s.cfg.AccountMin)
 
 		s.log.Infof(
 			"VRF key of account %d: root 0x%x, %s per key, at most %s left for %d accounts",

@@ -136,6 +136,11 @@ func TestPQRegistrationCommand(t *testing.T) {
 		assert.NotEqual(t, entries[0].BLSPubkey, entry.BLSPubkey)
 		assert.Equal(t, entries[0].XMSSPubkey, entry.XMSSPubkey)
 		assert.NotEqual(t, entries[0].Signature, entry.Signature, "the proof names the BLS key")
+
+		// This and the proof of the first run are two signatures of one leaf: what the
+		// command warns of when the BLS keys are not those of the mnemonic.
+		assert.Contains(t, stderr, "level=warning")
+		assert.Contains(t, stderr, "never register one post-quantum key for two BLS keys")
 	})
 
 	t.Run("builders", func(t *testing.T) {

@@ -224,7 +224,7 @@ func (g *generator) Run(ctx context.Context) (res *Result, err error) {
 		}
 	}
 
-	if err := writeParams(base+paramsFileExt, cfg.params()); err != nil {
+	if err := writeParams(base, cfg.params()); err != nil {
 		return nil, err
 	}
 
@@ -234,7 +234,9 @@ func (g *generator) Run(ctx context.Context) (res *Result, err error) {
 	}
 	defer closeFile(keys)
 
-	keyStage := &xmssStage{log: g.log, cfg: cfg, keys: keys, builders: g.builders}
+	keyStage := &xmssStage{
+		log: g.log, cfg: cfg, keys: keys, builders: g.builders, journalNodes: journalNodes,
+	}
 
 	if cfg.XMSSCache {
 		keyStage.caches, err = openRecordFile(base+cacheFileExt, xmss.CacheSize(cfg.Leaves))
@@ -279,12 +281,26 @@ func (g *generator) Run(ctx context.Context) (res *Result, err error) {
 	return &Result{KeyFile: base + keyFileExt}, nil
 }
 
-// writeParams writes the parameters file, or checks the one of an earlier run: keys built
-// over other ranges are other keys, and do not complete its files.
-func writeParams(path string, params Params) error {
+// writeParams writes the parameters file of the key files at base, or checks the one of
+// an earlier run: keys built over other ranges are other keys, and do not complete its
+// files. Key files without a parameters file are those of an earlier version of this
+// tool, whose records have other sizes: they are not completed either.
+func writeParams(base string, params Params) error {
+	path := base + paramsFileExt
+
 	//nolint:gosec // G304: the path is the output file the caller asked for.
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
+		for _, ext := range []string{keyFileExt, cacheFileExt, vrfFileExt} {
+			if _, statErr := os.Stat(base + ext); statErr == nil {
+				return fmt.Errorf("%s is there without %s: its keys are not those of leanVM 0.23, "+
+					"written by an earlier version of this tool, use another output directory",
+					base+ext, path)
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				return statErr
+			}
+		}
+
 		data, err = json.Marshal(params)
 		if err != nil {
 			return fmt.Errorf("failed to encode the parameters: %w", err)
