@@ -133,6 +133,7 @@ func (r *root) commands() []*cobra.Command {
 		newBLSAddressChangeCmd(log),
 		newPQSeedsCmd(log),
 		newPQKeysCmd(log, r.gpuRegistry),
+		newPQRegistrationCmd(log),
 		newDevicesCmd(log, r.gpuRegistry),
 		newVersionCmd(log),
 	}

@@ -1,4 +1,5 @@
-// Package xmss derives leanXMSS public keys and tree caches from ERC-8517 xmss seeds.
+// Package xmss derives leanXMSS public keys and tree caches from ERC-8517 xmss seeds, and
+// signs with the keys.
 //
 // A key is built over a range of leaf indices. The key of the full range, all 2^32
 // leaves, is the one of the specification and takes hours to build. A key pruned to a
@@ -20,6 +21,10 @@ const (
 	// PublicKeySize is the length in bytes of a leanXMSS public key: the root of its
 	// tree and its public parameter, 18 bytes each.
 	PublicKeySize = 36
+	// MessageSize is the length in bytes of the message a leanXMSS key signs.
+	MessageSize = 36
+	// SignatureSize is the length in bytes of a leanXMSS signature.
+	SignatureSize = 1894
 
 	// cacheLevel is the level of the tree a tree cache holds: a node of it has 2^10
 	// leaves below it.

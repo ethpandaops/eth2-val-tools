@@ -31,6 +31,22 @@ func openRecordFile(path string, size int) (*recordFile, error) {
 	return &recordFile{f: f, size: size}, nil
 }
 
+// openRecordFileForRead opens the file at path for reading records of the given size.
+// The file must exist.
+func openRecordFileForRead(path string, size int) (*recordFile, error) {
+	if size <= 0 {
+		return nil, fmt.Errorf("invalid record size %d", size)
+	}
+
+	//nolint:gosec // G304: the path is the file the caller asked for.
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+
+	return &recordFile{f: f, size: size}, nil
+}
+
 func (r *recordFile) offset(index uint64) int64 {
 	return int64(index) * int64(r.size)
 }

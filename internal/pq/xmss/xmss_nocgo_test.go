@@ -52,6 +52,29 @@ func TestUnsupported(t *testing.T) {
 			require.ErrorIs(t, test.call(), ErrUnsupported)
 		})
 	}
+
+	key, err := NewSecretKey(seed, pq.Range{Last: 15})
+	require.ErrorIs(t, err, ErrUnsupported)
+	assert.Nil(t, key)
+
+	key, err = LoadSecretKey(seed, [PublicKeySize]byte{}, nil)
+	require.ErrorIs(t, err, ErrUnsupported)
+	assert.Nil(t, key)
+
+	// The methods of a key no build without cgo can make.
+	var none SecretKey
+
+	assert.Equal(t, pq.Range{}, none.Leaves())
+	none.Close()
+
+	_, err = none.PublicKey()
+	require.ErrorIs(t, err, ErrUnsupported)
+
+	_, err = none.Sign([MessageSize]byte{}, 0)
+	require.ErrorIs(t, err, ErrUnsupported)
+
+	require.ErrorIs(t, Verify([PublicKeySize]byte{}, [MessageSize]byte{}, [SignatureSize]byte{}),
+		ErrUnsupported)
 }
 
 func TestUnsupportedMessage(t *testing.T) {

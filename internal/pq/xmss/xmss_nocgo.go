@@ -23,3 +23,39 @@ func PublicKeyAndCache(
 func VerifyCache(_ [32]byte, _ [PublicKeySize]byte, _ []byte) error {
 	return ErrUnsupported
 }
+
+// SecretKey is a leanXMSS key that signs. A build without cgo has none.
+type SecretKey struct{}
+
+// NewSecretKey returns ErrUnsupported: leanXMSS needs cgo.
+func NewSecretKey(_ [32]byte, _ pq.Range) (*SecretKey, error) {
+	return nil, ErrUnsupported
+}
+
+// LoadSecretKey returns ErrUnsupported: leanXMSS needs cgo.
+func LoadSecretKey(_ [32]byte, _ [PublicKeySize]byte, _ []byte) (*SecretKey, error) {
+	return nil, ErrUnsupported
+}
+
+// Leaves returns no range: a build without cgo has no key.
+func (*SecretKey) Leaves() pq.Range {
+	return pq.Range{}
+}
+
+// PublicKey returns ErrUnsupported: leanXMSS needs cgo.
+func (*SecretKey) PublicKey() ([PublicKeySize]byte, error) {
+	return [PublicKeySize]byte{}, ErrUnsupported
+}
+
+// Sign returns ErrUnsupported: leanXMSS needs cgo.
+func (*SecretKey) Sign(_ [MessageSize]byte, _ uint32) ([SignatureSize]byte, error) {
+	return [SignatureSize]byte{}, ErrUnsupported
+}
+
+// Close does nothing: a build without cgo has no key.
+func (*SecretKey) Close() {}
+
+// Verify returns ErrUnsupported: leanXMSS needs cgo.
+func Verify(_ [PublicKeySize]byte, _ [MessageSize]byte, _ [SignatureSize]byte) error {
+	return ErrUnsupported
+}

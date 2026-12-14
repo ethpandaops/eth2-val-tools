@@ -7,7 +7,7 @@ Validator key tooling for automated testnet deployments: BLS keystores for every
 This is a rewrite of [protolambda/eth2-val-tools](https://github.com/protolambda/eth2-val-tools) with the same commands, flags and outputs, except for `pq-keys`, which follows leanVM. See [Coming from protolambda/eth2-val-tools](#coming-from-protolambdaeth2-val-tools) for the differences.
 
 - [Install](#install)
-- [Commands](#commands): [`keystores`](#keystores), [`mnemonic`](#mnemonic), [`deposit-data`](#deposit-data), [`bls-address-change`](#bls-address-change), [`pubkeys`](#pubkeys), [`pq-seeds`](#pq-seeds), [`pq-keys`](#pq-keys), [`devices`](#devices), [`version`](#version)
+- [Commands](#commands): [`keystores`](#keystores), [`mnemonic`](#mnemonic), [`deposit-data`](#deposit-data), [`bls-address-change`](#bls-address-change), [`pubkeys`](#pubkeys), [`pq-seeds`](#pq-seeds), [`pq-keys`](#pq-keys), [`pq-registration`](#pq-registration), [`devices`](#devices), [`version`](#version)
 - [GPU](#gpu)
 - [Keystore output](#keystore-output)
 - [Development](#development)
@@ -61,6 +61,7 @@ Available Commands:
   keystores          Build range of keystores for any target format
   mnemonic           Create a random mnemonic
   pq-keys            Generate the post-quantum keys of a range of accounts: ERC-8519 keystores, leanXMSS public keys and tree caches, VRF roots and VRF caches, over a range of leanXMSS leaves and a range of VRF slots.
+  pq-registration    Create the EIP-8483 post-quantum registration requests of a range of accounts: the leanXMSS public key, the VRF data of validators, the proof of possession and the calldata for the registration contract. 1 json-encoded entry per line.
   pq-seeds           Derive ERC-8517 post-quantum seeds (account seed, leanXMSS seed, VRF seed) for the given range of accounts. 1 json-encoded entry per line.
   pubkeys            List pubkeys of the given range of validators. Output encoded as one pubkey per line.
   version            Print the version of this build and what it supports
@@ -367,6 +368,48 @@ With a GPU, both kinds of keys are hashed on it in turn, the leanXMSS keys of a 
 
 Keys over a small range are hashed on the CPU even with a GPU. A GPU hashes whole subtrees of `2^10` slots of a VRF key or more, which only ranges of more than `2^18` slots have in their cached layer, and the nodes of a leanXMSS key that have all their `2^10` leaves in the range: a key over less than that is built by leanVM.
 
+### `pq-registration`
+
+Creates the requests of [EIP-8483](https://eips.ethereum.org/EIPS/eip-8483), with which a validator or a builder registers its post-quantum material at the registration contracts. Needs a build with cgo.
+
+For every account it signs the proof of possession the contract checks with the leanXMSS key of the account: a leanXMSS signature at leaf 0 of `keccak256(domain | uint256(chain_id) | bls_pubkey | xmss_pubkey) | 0x00000000`, with `domain = keccak256("leanXMSS registration proof of possession v1")`. The BLS public key is the signing key of the same account index of `--bls-mnemonic`, as [`pubkeys`](#pubkeys) lists it.
+
+Leaf 0 signs the proof of possession and nothing else: a leaf that signs two messages reveals the key. The same account on the same chain always gives the same request.
+
+The keys come from one of two places:
+
+- `--keys-loc`, the `--out-loc` of a [`pq-keys`](#pq-keys) run for these accounts: the leanXMSS key is loaded from its tree cache in `<name>.xmss`, which leanVM checks against the seed and the public key, and the VRF root is read from `<name>.bin`. Nothing is built, the ranges are those of `<name>.json`, and `--xmss-leaves` and `--vrf-slots` are only compared with them when given. This is the way to register keys over large ranges, and the only way for keys over all leaves. It needs the tree caches (`pq-keys --xmss-cache`, the default).
+- Without `--keys-loc`, the leanXMSS key is built by leanVM over `--xmss-leaves` and the VRF key hashed on the CPU over `--vrf-slots`, for every account: 23 s per account for `2^20` leaves.
+
+```
+Create the EIP-8483 post-quantum registration requests of a range of accounts: the leanXMSS public key, the VRF data of validators, the proof of possession and the calldata for the registration contract. 1 json-encoded entry per line.
+
+Usage:
+  eth2-val-tools pq-registration [flags]
+
+Flags:
+      --as-json-list          If the json datas should be wrapped with brackets and separated with commas, like a json list.
+      --bls-mnemonic string   Mnemonic of the BLS keys the registrations are for, account by account. Defaults to --mnemonic without its passphrase.
+      --chain-id uint         EIP-155 chain ID of the network: the chain level of the ERC-8517 paths, and the chain the proofs of possession are bound to.
+  -h, --help                  help for pq-registration
+      --keys-loc string       Path of the output of pq-keys (its --out-loc) for these accounts. The keys are loaded from it instead of built again, over the ranges they were built over: the way to register keys over large ranges.
+      --max-parallel int      Configure maximum number of worker routines doing parallel work. (default 32)
+      --mnemonic string       Mnemonic to derive the post-quantum seeds from.
+      --passphrase string     Optional BIP-39 passphrase of the mnemonic.
+      --role string           Role of the accounts: validator or builder. Builders register no VRF data. (default "validator")
+      --source-max uint       Maximum account index in HD path range (excl.)
+      --source-min uint       Minimum account index in HD path range (incl.)
+      --vrf-slots string      Slots the VRF keys of validators are built over: first:last, both included, or full. The VRF root of an account depends on the range: use the range of the network. full is the key of the specification and hashes 2^32 slots per account. Not needed with --keys-loc.
+      --xmss-leaves string    Leaves the leanXMSS keys are built over: first:last, both included, or full. The public key of an account depends on the range: use the range of the network. full is the key of the specification: minutes per account on a fast GPU, more than a day per account without one. The proof of possession is signed at leaf 0, which the range contains. Not needed with --keys-loc.
+```
+
+One JSON object per account is printed: `account`, `path`, `bls_pubkey`, `xmss_pubkey`, `vrf_data` (validators), `pq_data` (the 36-byte public key, then for a validator the 36-byte VRF root), `signature` and `calldata`, which is `bls_pubkey | pq_data | signature`: the input of the call to the registration contract. It is 2014 bytes for a validator and 1978 for a builder. The call is made from the withdrawal address of the validator, or the execution address of the builder, with the fee the contract asks for.
+
+Example, the first 4 validators of a mnemonic on a devnet, with the keys of the `pq-keys` example:
+```shell
+eth2-val-tools pq-registration --mnemonic="..." --chain-id=560048 --source-min=0 --source-max=4 --keys-loc=pq_keys
+```
+
 ### `devices`
 
 ```
@@ -602,7 +645,8 @@ internal/
     xmss/                leanXMSS keys through leanVM (cgo), stub without cgo; the tree of a key, CPU builder and GPU-device builder
     range.go             range of leaves or slots a key is built over
     vrf/                 VRF tree, CPU hasher and GPU-device hasher
-    keygen/              resumable pq-keys generator and its record files
+    keygen/              resumable pq-keys generator, its record files and their reader
+    registration/        EIP-8483 registration requests
   gpu/                   device contract, registry, --gpu selectors
     gputest/             conformance suite and pure-Go reference device
     kernel/              shared kernel source, CUDA build, committed fatbin
@@ -632,7 +676,7 @@ Changed:
 
 New:
 
-- The `devices` and `version` commands.
+- The `devices`, `version` and `pq-registration` commands.
 - The global `--log-level` flag.
 - The `opencl` backend, for AMD and Intel GPUs.
 - `--max-parallel` on `deposit-data`, `pubkeys` and `bls-address-change`. The order of the output is unchanged.

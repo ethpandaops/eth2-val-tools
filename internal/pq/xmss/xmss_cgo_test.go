@@ -5,6 +5,7 @@ package xmss
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"math"
 	"testing"
 
@@ -167,4 +168,63 @@ func TestVerifyCache(t *testing.T) {
 			require.ErrorContains(t, err, "load leanXMSS tree cache")
 		})
 	}
+}
+
+func TestSecretKey(t *testing.T) {
+	seed := hex32(t, testSeed)
+	leaves := pq.Range{First: 2, Last: 1100}
+	message := [MessageSize]byte{0x42, 1, 2, 3}
+
+	key, err := NewSecretKey(seed, leaves)
+	require.NoError(t, err)
+
+	defer key.Close()
+
+	assert.Equal(t, leaves, key.Leaves())
+
+	pubkey, err := key.PublicKey()
+	require.NoError(t, err)
+
+	want, cache, err := PublicKeyAndCache(seed, leaves)
+	require.NoError(t, err)
+	assert.Equal(t, want, pubkey)
+
+	// A key loaded from its tree cache knows its range and signs as the built one.
+	loaded, err := LoadSecretKey(seed, pubkey, cache)
+	require.NoError(t, err)
+
+	defer loaded.Close()
+
+	assert.Equal(t, leaves, loaded.Leaves())
+
+	for _, leaf := range []uint32{2, 1023, 1024, 1100} {
+		signature, err := key.Sign(message, leaf)
+		require.NoError(t, err)
+		require.NoError(t, Verify(pubkey, message, signature), "leaf %d", leaf)
+
+		again, err := loaded.Sign(message, leaf)
+		require.NoError(t, err)
+		assert.Equal(t, signature, again, "leaf %d", leaf)
+
+		other := message
+		other[0] ^= 1
+		require.ErrorContains(t, Verify(pubkey, other, signature), "verify leanXMSS signature")
+
+		otherKey := pubkey
+		otherKey[0] ^= 1
+		require.Error(t, Verify(otherKey, message, signature))
+	}
+
+	for _, leaf := range []uint32{0, 1, 1101, math.MaxUint32} {
+		_, err := key.Sign(message, leaf)
+		require.EqualError(t, err, fmt.Sprintf("leaf %d is not in the leaves 2:1100 of the key", leaf))
+	}
+
+	_, err = NewSecretKey(seed, pq.Range{First: 2, Last: 1})
+	require.ErrorContains(t, err, "the last index is before the first")
+
+	cache[len(cache)-1] ^= 1
+
+	_, err = LoadSecretKey(seed, pubkey, cache)
+	require.ErrorContains(t, err, "load leanXMSS tree cache")
 }
