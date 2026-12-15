@@ -273,7 +273,7 @@ eth2-val-tools pq-seeds --mnemonic="$(eth2-val-tools mnemonic)" --chain-id=56004
 
 Generates everything a post-quantum network needs for a range of accounts of a mnemonic, with the seeds of [ERC-8517](https://github.com/ethereum/ERCs/blob/master/ERCS/erc-8517.md). Needs a build with cgo.
 
-The keys are those of [leanVM](https://github.com/leanEthereum/leanVM) `0.24.0-beta.1`, leanXMSS and leanVRF at 160 bits: a leanXMSS key is one tree over `2^32` leaves with a 40-byte public key, a VRF key a tree over `2^32` slots with a 40-byte root. The files of an earlier leanVM are not compatible: `0.23` had 36-byte keys and roots, `0.19` 32-byte ones.
+The keys are those of [leanVM](https://github.com/leanEthereum/leanVM) `0.24.0`, leanXMSS and leanVRF at 160 bits: a leanXMSS key is one tree over `2^32` leaves with a 40-byte public key, a VRF key a tree over `2^32` slots with a 40-byte root. The files of an earlier leanVM are not compatible: `0.23` had 36-byte keys and roots, `0.19` 32-byte ones.
 
 #### Ranges
 
@@ -678,7 +678,7 @@ Commands, flags, outputs and file layouts are the same, so the tool can replace 
 
 Changed:
 
-- `pq-keys` makes the keys of leanVM `0.24.0-beta.1`, the old tool those of `0.19`: public keys and VRF roots are 40 bytes instead of 32, keys are built over the ranges of the new required flags `--xmss-leaves` and `--vrf-slots`, the records of `<name>.bin` are 80 bytes, `<name>.vrf` and `<name>.xmss` hold the caches of leanVM in place of the tree state of slot 0 and the tree cache of 14696 bytes, and `<name>.json` is new. See [`pq-keys`](#pq-keys). Networks on leanVM `0.19` need the old tool.
+- `pq-keys` makes the keys of leanVM `0.24.0`, the old tool those of `0.19`: public keys and VRF roots are 40 bytes instead of 32, keys are built over the ranges of the new required flags `--xmss-leaves` and `--vrf-slots`, the records of `<name>.bin` are 80 bytes, `<name>.vrf` and `<name>.xmss` hold the caches of leanVM in place of the tree state of slot 0 and the tree cache of 14696 bytes, and `<name>.json` is new. See [`pq-keys`](#pq-keys). Networks on leanVM `0.19` need the old tool.
 - `bls-address-change` prints `to_execution_address` EIP-55 checksummed instead of lowercase. This is the only change to an output.
 - A reversed range (`--source-max` below `--source-min`) is an error.
 - `--gpu` takes selectors (`all`, `opencl`, `cuda:1`, lists), and `auto` uses all GPUs of a backend instead of the first one. `auto`, `metal`, `cuda` and `off` keep their meaning.
