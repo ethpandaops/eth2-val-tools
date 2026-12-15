@@ -20,7 +20,7 @@ RUN apt-get update \
       cuda-nvcc-12-8=${NVCC_VERSION} g++ make \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /kernel
-COPY Makefile platform.h vrf.h vrf.cu ./
+COPY Makefile platform.h vrf.h xmss.h vrf.cu ./
 
 # build: compile the fatbin
 FROM toolchain AS build

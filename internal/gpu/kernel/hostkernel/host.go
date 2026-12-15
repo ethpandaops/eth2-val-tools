@@ -9,15 +9,20 @@ package hostkernel
 
 /*
 void pqvrf_host_subtree(const unsigned long long *pre, unsigned long long *out,
-                        unsigned int base, unsigned int count, unsigned int subh);
+                        unsigned int first, unsigned int base, unsigned int count,
+                        unsigned int subh);
 void pqvrf_host_reduce(const unsigned long long *in, unsigned long long *out,
                        unsigned int count);
+void pqvrf_host_xmss_leaves(const unsigned long long *key, unsigned long long *out,
+                            unsigned int first, unsigned int base, unsigned int count);
+void pqvrf_host_xmss_reduce(const unsigned long long *key, const unsigned long long *in,
+                            unsigned long long *out, unsigned int level,
+                            unsigned int first, unsigned int count);
 */
 import "C"
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
@@ -33,14 +38,15 @@ import (
 const (
 	// name is the device name of the worker.
 	name = "cuda kernel on the host"
-	// subtreeParts is the number of calls the subtrees of one tree are split into, as
+	// subtreeParts is the number of calls the subtrees of one job are split into, as
 	// the CUDA backend splits its launches.
 	subtreeParts = 8
-	// nodeLanes is the number of 64-bit lanes of a tree node.
-	nodeLanes = 4
-	// maxTop is the highest number of levels above the subtrees. A CPU takes minutes
-	// for more, and the node buffer of 2^maxTop subtrees is 128 MiB of host memory.
-	maxTop = 20
+	// maxSubtrees is the highest number of subtrees of a job: a CPU takes minutes for
+	// more.
+	maxSubtrees = 1 << 12
+	// maxXMSSNodes is the highest number of nodes of a leanXMSS job: a CPU takes
+	// minutes for more.
+	maxXMSSNodes = 16
 )
 
 // errClosed is returned by a worker that was closed.
@@ -55,9 +61,9 @@ type worker struct {
 
 var _ gpu.Worker = (*worker)(nil)
 
-// NewWorker returns a worker that hashes trees with the kernel code on the CPU, in the
-// steps a GPU backend takes: subtree roots first, then one reduce pass per level. An
-// invalid subtree height is reported by HashTree.
+// NewWorker returns a worker that hashes with the kernel code on the CPU, in the steps
+// a GPU backend takes: subtree roots first, then one reduce pass per level. An invalid
+// subtree height is reported by HashTree.
 func NewWorker(subtreeHeight int) gpu.Worker {
 	return &worker{subtreeHeight: subtreeHeight}
 }
@@ -85,60 +91,103 @@ func (w *worker) HashTree(ctx context.Context, job gpu.TreeJob) (*gpu.TreeResult
 		return nil, errClosed
 	}
 
-	if err := gpu.ValidateSubtreeHeight(w.subtreeHeight, job.Depth); err != nil {
+	layout, err := gpu.NewLayout(job, w.subtreeHeight)
+	if err != nil {
 		return nil, err
 	}
 
-	top := job.Depth - w.subtreeHeight
-	if top > maxTop {
-		return nil, fmt.Errorf("invalid tree depth %d: the host kernel hashes up to %d "+
-			"levels above a subtree height of %d", job.Depth, maxTop, w.subtreeHeight)
+	if layout.Subtrees() > maxSubtrees {
+		return nil, fmt.Errorf("the host kernel hashes up to %d subtrees, the job has %d",
+			maxSubtrees, layout.Subtrees())
 	}
 
-	// Level k has subtrees >> k nodes and starts at node offsets[k] of the buffer.
-	subtrees := 1 << top
-	offsets := make([]int, top+1)
-
-	for k := 1; k <= top; k++ {
-		offsets[k] = offsets[k-1] + subtrees>>(k-1)
-	}
-
-	nodes := make([]uint64, 2*subtrees*nodeLanes)
+	nodes := make([]uint64, layout.Nodes()*gpu.NodeLanes)
 	prefix := job.Prefix
 
-	parts := subtreeParts
-	if subtrees < subtreeParts {
-		parts = 1
-	}
-
-	count := subtrees / parts
-
-	for part := range parts {
+	for _, part := range layout.Parts(subtreeParts, 1) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 
 		C.pqvrf_host_subtree(lanePointer(prefix[:], 0), lanePointer(nodes, 0),
-			C.uint(part*count), C.uint(count), C.uint(w.subtreeHeight))
+			C.uint(layout.FirstSubtree), C.uint(part.Base), C.uint(part.Count),
+			C.uint(w.subtreeHeight))
 	}
 
-	for k := range top {
+	for k := range layout.Top() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 
-		C.pqvrf_host_reduce(lanePointer(nodes, offsets[k]), lanePointer(nodes, offsets[k+1]),
-			C.uint(subtrees>>(k+1)))
+		in, _ := layout.Level(k)
+		out, count := layout.Level(k + 1)
+
+		C.pqvrf_host_reduce(lanePointer(nodes, in), lanePointer(nodes, out), C.uint(count))
 	}
 
-	result := &gpu.TreeResult{
-		FirstSubtree: node(nodes, 0),
-		Siblings:     make([][32]byte, top),
-		Root:         node(nodes, offsets[top]),
+	offset, count := layout.Level(layout.Top())
+	result := &gpu.TreeResult{Nodes: make([]gpu.Node, count)}
+
+	for i := range result.Nodes {
+		result.Nodes[i] = gpu.NodeFromLanes(nodes[(offset+uint64(i))*gpu.NodeLanes:])
 	}
 
-	for k := range top {
-		result.Siblings[k] = node(nodes, offsets[k]+1)
+	return result, nil
+}
+
+// HashXMSS implements gpu.Worker.
+func (w *worker) HashXMSS(ctx context.Context, job gpu.XMSSJob) (*gpu.XMSSResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.closed {
+		return nil, errClosed
+	}
+
+	layout, err := gpu.NewXMSSLayout(job)
+	if err != nil {
+		return nil, err
+	}
+
+	if job.Count > maxXMSSNodes {
+		return nil, fmt.Errorf("the host kernel hashes up to %d leanXMSS nodes, the job has %d",
+			maxXMSSNodes, job.Count)
+	}
+
+	nodes := make([]uint64, layout.Nodes()*gpu.XMSSNodeLanes)
+	key := job.Key
+
+	for _, part := range layout.Parts(subtreeParts, 1) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		C.pqvrf_host_xmss_leaves((*C.ulonglong)(unsafe.Pointer(&key[0])), xmssPointer(nodes, 0),
+			C.uint(layout.FirstSubtree), C.uint(part.Base), C.uint(part.Count))
+	}
+
+	for k := range layout.Top() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		in, _ := layout.Level(k)
+		out, count := layout.Level(k + 1)
+
+		C.pqvrf_host_xmss_reduce((*C.ulonglong)(unsafe.Pointer(&key[0])),
+			xmssPointer(nodes, in), xmssPointer(nodes, out),
+			C.uint(k+1), C.uint(layout.FirstSubtree>>(k+1)), C.uint(count))
+	}
+
+	offset, count := layout.Level(layout.Top())
+	result := &gpu.XMSSResult{Nodes: make([]gpu.XMSSNode, count)}
+
+	for i := range result.Nodes {
+		result.Nodes[i] = gpu.XMSSNodeFromLanes(nodes[(offset+uint64(i))*gpu.XMSSNodeLanes:])
 	}
 
 	return result, nil
@@ -155,17 +204,11 @@ func (w *worker) Close() error {
 }
 
 // lanePointer returns the C pointer to the node at index of a lane buffer.
-func lanePointer(lanes []uint64, index int) *C.ulonglong {
-	return (*C.ulonglong)(unsafe.Pointer(&lanes[index*nodeLanes]))
+func lanePointer(lanes []uint64, index uint64) *C.ulonglong {
+	return (*C.ulonglong)(unsafe.Pointer(&lanes[index*gpu.NodeLanes]))
 }
 
-// node returns the node at index of a lane buffer: its lanes in little-endian order.
-func node(lanes []uint64, index int) [32]byte {
-	var out [32]byte
-
-	for i, lane := range lanes[index*nodeLanes : (index+1)*nodeLanes] {
-		binary.LittleEndian.PutUint64(out[8*i:], lane)
-	}
-
-	return out
+// xmssPointer returns the C pointer to the leanXMSS node at index of a lane buffer.
+func xmssPointer(lanes []uint64, index uint64) *C.ulonglong {
+	return (*C.ulonglong)(unsafe.Pointer(&lanes[index*gpu.XMSSNodeLanes]))
 }

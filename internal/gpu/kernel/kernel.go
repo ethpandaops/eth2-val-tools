@@ -1,9 +1,10 @@
-// Package kernel owns the GPU kernel that hashes the VRF Merkle tree: one source in the C
-// subset that nvcc, OpenCL C 1.2 and a host C compiler accept (platform.h, vrf.h), the thin
-// entry files vrf.cu and vrf.cl, and the compiled CUDA fatbin.
+// Package kernel owns the GPU kernel that hashes the VRF Merkle tree and the tree of a
+// leanXMSS key: one source in the C subset that nvcc, OpenCL C 1.2 and a host C compiler
+// accept (platform.h, vrf.h, xmss.h), the thin entry files vrf.cu and vrf.cl, and the
+// compiled CUDA fatbin.
 //
 // The CUDA backend loads the committed fatbin, the OpenCL backend compiles the sources at
-// run time. The fatbin is built reproducibly from platform.h, vrf.h and vrf.cu with
+// run time. The fatbin is built reproducibly from platform.h, vrf.h, xmss.h and vrf.cu with
 // 'make kernels-docker' in the repository root; fatbin/SOURCE.sha256 records the sources
 // it was built from, and the tests of this package fail when they no longer match.
 //
@@ -22,12 +23,19 @@ import (
 	"sync"
 )
 
-// Names of the two kernel entry points, the same in the CUDA image and the OpenCL program.
+// Names of the kernel entry points, the same in the CUDA image and the OpenCL program.
 const (
-	// EntrySubtree hashes whole subtrees of leaves into their roots, one per thread.
+	// EntrySubtree hashes whole subtrees of leaves of a VRF tree into their roots, one
+	// per thread.
 	EntrySubtree = "subtree"
-	// EntryReduce hashes pairs of nodes into their parents, one per thread.
+	// EntryReduce hashes pairs of nodes of a VRF tree into their parents, one per
+	// thread.
 	EntryReduce = "reduce"
+	// EntryXMSSLeaves hashes leaves of a leanXMSS key, one per thread.
+	EntryXMSSLeaves = "xmss_leaves"
+	// EntryXMSSReduce hashes pairs of nodes of a leanXMSS key into their parents, one
+	// per thread.
+	EntryXMSSReduce = "xmss_reduce"
 )
 
 var (
@@ -36,6 +44,9 @@ var (
 
 	//go:embed vrf.h
 	vrfSource string
+
+	//go:embed xmss.h
+	xmssSource string
 
 	//go:embed vrf.cu
 	cudaSource string
@@ -77,16 +88,23 @@ func CUDAImage() ([]byte, error) {
 }
 
 // OpenCLSources returns the program sources in the order they must be passed to
-// clCreateProgramWithSource: platform.h, vrf.h, vrf.cl.
+// clCreateProgramWithSource: platform.h, vrf.h, xmss.h, vrf.cl.
 func OpenCLSources() []string {
-	return []string{platformSource, vrfSource, openCLSource}
+	return []string{platformSource, vrfSource, xmssSource, openCLSource}
 }
 
-// SourceHash is the sha256 (hex) of platform.h | vrf.h | vrf.cu.
+// XMSSSource returns xmss.h, the tree of a leanXMSS key, for a kernel that brings its
+// own keccak_f and its own definitions of the contract of platform.h: the Metal shader.
+func XMSSSource() string {
+	return xmssSource
+}
+
+// SourceHash is the sha256 (hex) of platform.h | vrf.h | xmss.h | vrf.cu.
 func SourceHash() string {
 	hash := sha256.New()
 	hash.Write([]byte(platformSource))
 	hash.Write([]byte(vrfSource))
+	hash.Write([]byte(xmssSource))
 	hash.Write([]byte(cudaSource))
 
 	return hex.EncodeToString(hash.Sum(nil))

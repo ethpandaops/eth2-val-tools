@@ -13,7 +13,9 @@ import (
 
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu"
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu/gputest"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/vrf"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq/xmss"
 )
 
 var referenceInfo = gpu.Info{
@@ -33,8 +35,8 @@ func testSeed(t *testing.T) [32]byte {
 	return [32]byte(raw)
 }
 
-// TestReferenceWorker checks the result against the definition of its fields, node
-// by node, without the reduction the worker itself uses.
+// TestReferenceWorker checks the result against the definition of its nodes, node by
+// node, without the reduction the worker itself uses.
 func TestReferenceWorker(t *testing.T) {
 	ctx := t.Context()
 	seed := testSeed(t)
@@ -42,13 +44,14 @@ func TestReferenceWorker(t *testing.T) {
 	tests := []struct {
 		name          string
 		subtreeHeight int
-		depth         int
+		height        int
+		first         uint64
+		count         int
 	}{
-		{"the subtree is the tree", 5, 5},
-		{"one level", 4, 5},
-		{"leaf pairs", 1, 6},
-		{"default height", gputest.DefaultSubtreeHeight, 12},
-		{"tall subtrees", 10, 12},
+		{"the subtrees are the nodes", 10, 10, 1<<22 - 2, 2},
+		{"one level", 10, 11, 5, 3},
+		{"default height", gputest.DefaultSubtreeHeight, 13, 100, 2},
+		{"tall subtrees", 12, 14, 1<<18 - 1, 1},
 	}
 
 	for _, tt := range tests {
@@ -60,25 +63,18 @@ func TestReferenceWorker(t *testing.T) {
 
 			result, err := worker.HashTree(ctx, gpu.TreeJob{
 				Prefix: vrf.KernelPrefix(seed),
-				Depth:  tt.depth,
+				Height: tt.height,
+				First:  tt.first,
+				Count:  tt.count,
 			})
 			require.NoError(t, err)
+			require.Len(t, result.Nodes, tt.count)
 
-			first, err := vrf.Node(ctx, seed, tt.subtreeHeight, 0)
-			require.NoError(t, err)
-			assert.Equal(t, first, result.FirstSubtree)
-
-			require.Len(t, result.Siblings, tt.depth-tt.subtreeHeight)
-
-			for k, sibling := range result.Siblings {
-				want, err := vrf.Node(ctx, seed, tt.subtreeHeight+k, 1)
+			for i, node := range result.Nodes {
+				want, err := vrf.Subtree(seed, tt.height, tt.first+uint64(i))
 				require.NoError(t, err)
-				assert.Equal(t, want, sibling, "sibling %d", k)
+				assert.Equal(t, want, node, "node %d", i)
 			}
-
-			root, err := vrf.Node(ctx, seed, tt.depth, 0)
-			require.NoError(t, err)
-			assert.Equal(t, root, result.Root)
 
 			require.NoError(t, worker.Close())
 		})
@@ -88,15 +84,20 @@ func TestReferenceWorker(t *testing.T) {
 func TestReferenceWorkerErrors(t *testing.T) {
 	seed := testSeed(t)
 	prefix := vrf.KernelPrefix(seed)
+	job := func(prefix [7]uint64) gpu.TreeJob {
+		return gpu.TreeJob{Prefix: prefix, Height: 11, Count: 1}
+	}
 
 	otherDomain := prefix
 	otherDomain[0] ^= 1
 
-	otherIndex := prefix
-	otherIndex[5] ^= 1 << 16
+	otherBatch := prefix
+	otherBatch[5] ^= 1 << 16
 
 	noPadding := prefix
 	noPadding[6] = 0
+
+	const notTheBlock = "not the VRF_SECRET block of secret batch 0"
 
 	tests := []struct {
 		name          string
@@ -104,15 +105,14 @@ func TestReferenceWorkerErrors(t *testing.T) {
 		job           gpu.TreeJob
 		wantErr       string
 	}{
-		{"no subtree height", 0, gpu.TreeJob{Prefix: prefix, Depth: 8}, "invalid gpu subtree height 0"},
-		{"subtree above the kernel stack", 17, gpu.TreeJob{Prefix: prefix, Depth: 20}, "invalid gpu subtree height 17"},
-		{"subtree above the tree", 4, gpu.TreeJob{Prefix: prefix, Depth: 3}, "invalid gpu subtree height 4"},
-		{"no depth", 4, gpu.TreeJob{Prefix: prefix}, "invalid tree depth 0"},
-		{"too deep", 16, gpu.TreeJob{Prefix: prefix, Depth: 32}, "deeper than a VRF tree"},
-		{"other domain", 4, gpu.TreeJob{Prefix: otherDomain, Depth: 8}, "not the VRF_SECRET block of leaf 0"},
-		{"other leaf index", 4, gpu.TreeJob{Prefix: otherIndex, Depth: 8}, "not the VRF_SECRET block of leaf 0"},
-		{"no padding", 4, gpu.TreeJob{Prefix: noPadding, Depth: 8}, "not the VRF_SECRET block of leaf 0"},
-		{"no prefix", 4, gpu.TreeJob{Depth: 8}, "not the VRF_SECRET block of leaf 0"},
+		{"no subtree height", 0, job(prefix), "invalid gpu subtree height 0"},
+		{"subtree above the kernel stack", 17, job(prefix), "invalid gpu subtree height 17"},
+		{"subtree above the layer", 12, job(prefix), "invalid layer height 11"},
+		{"no nodes", 10, gpu.TreeJob{Prefix: prefix, Height: 11}, "invalid nodes"},
+		{"other domain", 10, job(otherDomain), notTheBlock},
+		{"other batch", 10, job(otherBatch), notTheBlock},
+		{"no padding", 10, job(noPadding), notTheBlock},
+		{"no prefix", 10, job([7]uint64{}), notTheBlock},
 	}
 
 	for _, tt := range tests {
@@ -129,19 +129,19 @@ func TestReferenceWorkerErrors(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 
-		worker := gputest.NewReferenceWorker(referenceInfo, 4)
+		worker := gputest.NewReferenceWorker(referenceInfo, 10)
 
-		result, err := worker.HashTree(ctx, gpu.TreeJob{Prefix: prefix, Depth: 8})
+		result, err := worker.HashTree(ctx, job(prefix))
 		require.ErrorIs(t, err, context.Canceled)
 		assert.Nil(t, result)
 	})
 
 	t.Run("closed", func(t *testing.T) {
-		worker := gputest.NewReferenceWorker(referenceInfo, 4)
+		worker := gputest.NewReferenceWorker(referenceInfo, 10)
 		require.NoError(t, worker.Close())
 		require.NoError(t, worker.Close())
 
-		result, err := worker.HashTree(t.Context(), gpu.TreeJob{Prefix: prefix, Depth: 8})
+		result, err := worker.HashTree(t.Context(), job(prefix))
 		require.ErrorContains(t, err, "closed")
 		assert.Nil(t, result)
 	})
@@ -149,8 +149,8 @@ func TestReferenceWorkerErrors(t *testing.T) {
 
 func TestReferenceWorkerConcurrent(t *testing.T) {
 	ctx := t.Context()
-	job := gpu.TreeJob{Prefix: vrf.KernelPrefix(testSeed(t)), Depth: 10}
-	worker := gputest.NewReferenceWorker(referenceInfo, 4)
+	job := gpu.TreeJob{Prefix: vrf.KernelPrefix(testSeed(t)), Height: 12, First: 3, Count: 2}
+	worker := gputest.NewReferenceWorker(referenceInfo, 10)
 
 	want, err := worker.HashTree(ctx, job)
 	require.NoError(t, err)
@@ -178,6 +178,44 @@ func TestReferenceWorkerConcurrent(t *testing.T) {
 	require.NoError(t, worker.Close())
 }
 
+// TestReferenceWorkerXMSS checks the nodes of a leanXMSS job against the tree of the
+// key, node by node.
+func TestReferenceWorkerXMSS(t *testing.T) {
+	ctx := t.Context()
+	leaves := pq.Range{First: 1000, Last: 5000}
+
+	tree, err := xmss.NewTree(testSeed(t), leaves)
+	require.NoError(t, err)
+
+	worker := gputest.NewReferenceWorker(referenceInfo, 10)
+	job := gpu.XMSSJob{Key: tree.KernelKey(), First: 1, Count: 3}
+
+	result, err := worker.HashXMSS(ctx, job)
+	require.NoError(t, err)
+	require.Len(t, result.Nodes, 3)
+
+	// The nodes 1 to 3 have all their leaves in the range: they are the key's.
+	for i, node := range result.Nodes {
+		want, err := tree.Node(xmss.CacheLevel, 1+uint32(i))
+		require.NoError(t, err)
+		assert.Equal(t, want, node, "node %d", i)
+	}
+
+	_, err = worker.HashXMSS(ctx, gpu.XMSSJob{Key: tree.KernelKey()})
+	require.ErrorContains(t, err, "invalid number of leanXMSS nodes 0")
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	_, err = worker.HashXMSS(cancelled, job)
+	require.ErrorIs(t, err, context.Canceled)
+
+	require.NoError(t, worker.Close())
+
+	_, err = worker.HashXMSS(ctx, job)
+	require.ErrorContains(t, err, "closed")
+}
+
 func TestReferenceDevice(t *testing.T) {
 	log, _ := logtest.NewNullLogger()
 	device := gputest.NewReferenceDevice(referenceInfo)
@@ -192,9 +230,10 @@ func TestReferenceDevice(t *testing.T) {
 		wantErr    string
 	}{
 		{name: "default", wantHeight: gputest.DefaultSubtreeHeight},
-		{name: "explicit", opts: gpu.Options{SubtreeHeight: 9}, wantHeight: 9},
+		{name: "explicit", opts: gpu.Options{SubtreeHeight: 12}, wantHeight: 12},
 		{name: "largest", opts: gpu.Options{SubtreeHeight: 16}, wantHeight: 16},
 		{name: "too large", opts: gpu.Options{SubtreeHeight: 17}, wantErr: "invalid gpu subtree height 17"},
+		{name: "too small", opts: gpu.Options{SubtreeHeight: 9}, wantErr: "invalid gpu subtree height 9"},
 		{name: "negative", opts: gpu.Options{SubtreeHeight: -1}, wantErr: "invalid gpu subtree height -1"},
 	}
 

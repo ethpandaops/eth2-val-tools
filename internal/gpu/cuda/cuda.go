@@ -13,7 +13,6 @@ package cuda
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"runtime"
@@ -27,7 +26,7 @@ import (
 )
 
 // DefaultSubtreeHeight is the subtree height of a worker opened without one.
-const DefaultSubtreeHeight = 6
+const DefaultSubtreeHeight = 10
 
 const (
 	// vendor is the vendor every device of this backend reports.
@@ -35,18 +34,15 @@ const (
 	// blockSize is the thread block size of a launch. The kernels return at once for
 	// threads beyond the count they are given, so grids are rounded up to it.
 	blockSize = 256
-	// subtreeParts is the number of launches the subtrees of one tree are split into,
+	// subtreeParts is the number of launches the subtrees of one job are split into,
 	// which bounds the time of one launch and lets a job stop between them.
-	subtreeParts = 8
-	// nodeSize is the size of a tree node in bytes: 4 keccak lanes.
-	nodeSize = 32
-	// nodeLanes is the number of 64-bit lanes of a tree node.
-	nodeLanes = 4
+	subtreeParts = 16
+	// nodeSize is the size of a tree node in a device buffer, in bytes.
+	nodeSize = gpu.NodeBufferSize
+	// xmssNodeSize is the size of a node of a leanXMSS key in a device buffer.
+	xmssNodeSize = gpu.XMSSNodeBufferSize
 	// prefixSize is the size of the job prefix in bytes: 7 keccak lanes.
 	prefixSize = 56
-	// maxTop is the highest number of levels above the subtrees: the kernels count
-	// subtrees in 32 bits.
-	maxTop = 31
 	// deviceNameSize is the size of the buffer a device name is read into.
 	deviceNameSize = 256
 	// mebibyte is the unit device memory is reported in.
@@ -180,7 +176,7 @@ func (d *device) Open(
 		subtreeHeight = DefaultSubtreeHeight
 	}
 
-	if err := gpu.ValidateSubtreeHeight(subtreeHeight, gpu.MaxSubtreeHeight); err != nil {
+	if err := gpu.ValidateSubtreeHeight(subtreeHeight); err != nil {
 		return nil, err
 	}
 
@@ -229,15 +225,16 @@ func (d *device) Open(
 	return w, nil
 }
 
-// request is one HashTree call on its way to the thread of the worker.
+// request is one job on its way to the thread of the worker.
 type request struct {
-	ctx   context.Context // of the call: it travels with the job to the worker thread
-	job   gpu.TreeJob
+	// run hashes the job on the session, on the worker thread, with the context of the
+	// call that brought it.
+	run   func(s *session) (any, error)
 	reply chan reply // buffered: the worker never waits for a caller that gave up
 }
 
 type reply struct {
-	result *gpu.TreeResult
+	result any
 	err    error
 }
 
@@ -271,11 +268,42 @@ func (w *worker) SubtreeHeight() int {
 // HashTree implements gpu.Worker. When ctx is cancelled it returns at once; the thread
 // stops the job at its next launch boundary and then serves the next one.
 func (w *worker) HashTree(ctx context.Context, job gpu.TreeJob) (*gpu.TreeResult, error) {
+	result, err := w.do(ctx, func(s *session) (any, error) { return s.hashTree(ctx, job) })
+	if err != nil {
+		return nil, err
+	}
+
+	tree, ok := result.(*gpu.TreeResult)
+	if !ok {
+		return nil, errors.New("the cuda worker returned no tree result")
+	}
+
+	return tree, nil
+}
+
+// HashXMSS implements gpu.Worker. When ctx is cancelled it returns at once; the thread
+// stops the job at its next launch boundary and then serves the next one.
+func (w *worker) HashXMSS(ctx context.Context, job gpu.XMSSJob) (*gpu.XMSSResult, error) {
+	result, err := w.do(ctx, func(s *session) (any, error) { return s.hashXMSS(ctx, job) })
+	if err != nil {
+		return nil, err
+	}
+
+	nodes, ok := result.(*gpu.XMSSResult)
+	if !ok {
+		return nil, errors.New("the cuda worker returned no leanXMSS result")
+	}
+
+	return nodes, nil
+}
+
+// do hands a job to the worker thread and waits for its result.
+func (w *worker) do(ctx context.Context, run func(s *session) (any, error)) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	req := &request{ctx: ctx, job: job, reply: make(chan reply, 1)}
+	req := &request{run: run, reply: make(chan reply, 1)}
 
 	select {
 	case w.requests <- req:
@@ -324,7 +352,7 @@ func (w *worker) run(s *session, opened chan<- error) {
 	for {
 		select {
 		case req := <-w.requests:
-			result, err := s.hashTree(req.ctx, req.job)
+			result, err := req.run(s)
 			req.reply <- reply{result: result, err: err}
 		case <-w.quit:
 			w.closeErr = s.close()
@@ -340,28 +368,45 @@ func (w *worker) run(s *session, opened chan<- error) {
 // parameter list as an array of pointers to the values; both live here, in the heap
 // allocated session, so that they have a fixed address for the duration of a call.
 type launchArgs struct {
-	// subtree(pre, out, base, count, subh)
+	// subtree(pre, out, first, base, count, subh)
 	prefix  uint64
 	nodes   uint64
+	first   uint32
 	base    uint32
 	count   uint32
 	height  uint32
-	subtree [5]unsafe.Pointer
+	subtree [6]unsafe.Pointer
 
 	// reduce(in, out, count)
 	in     uint64
 	out    uint64
 	pairs  uint32
 	reduce [3]unsafe.Pointer
+
+	// xmss_leaves(key, out, first, base, count), key in the prefix buffer
+	xmssNodes  uint64
+	xmssFirst  uint32
+	xmssBase   uint32
+	xmssCount  uint32
+	xmssLeaves [5]unsafe.Pointer
+
+	// xmss_reduce(key, in, out, level, first, count)
+	xmssIn     uint64
+	xmssOut    uint64
+	xmssLevel  uint32
+	xmssIndex  uint32
+	xmssPairs  uint32
+	xmssReduce [6]unsafe.Pointer
 }
 
 // bind points the parameter lists at the values, in the order of the kernel signatures.
 //
 //nolint:gosec // G103: the driver takes a parameter list as untyped pointers to the values
 func (a *launchArgs) bind() {
-	a.subtree = [5]unsafe.Pointer{
+	a.subtree = [6]unsafe.Pointer{
 		unsafe.Pointer(&a.prefix),
 		unsafe.Pointer(&a.nodes),
+		unsafe.Pointer(&a.first),
 		unsafe.Pointer(&a.base),
 		unsafe.Pointer(&a.count),
 		unsafe.Pointer(&a.height),
@@ -370,6 +415,21 @@ func (a *launchArgs) bind() {
 		unsafe.Pointer(&a.in),
 		unsafe.Pointer(&a.out),
 		unsafe.Pointer(&a.pairs),
+	}
+	a.xmssLeaves = [5]unsafe.Pointer{
+		unsafe.Pointer(&a.prefix),
+		unsafe.Pointer(&a.xmssNodes),
+		unsafe.Pointer(&a.xmssFirst),
+		unsafe.Pointer(&a.xmssBase),
+		unsafe.Pointer(&a.xmssCount),
+	}
+	a.xmssReduce = [6]unsafe.Pointer{
+		unsafe.Pointer(&a.prefix),
+		unsafe.Pointer(&a.xmssIn),
+		unsafe.Pointer(&a.xmssOut),
+		unsafe.Pointer(&a.xmssLevel),
+		unsafe.Pointer(&a.xmssIndex),
+		unsafe.Pointer(&a.xmssPairs),
 	}
 }
 
@@ -386,12 +446,16 @@ type session struct {
 	module    uintptr // CUmodule
 	subtree   uintptr // CUfunction
 	reduce    uintptr // CUfunction
-	prefix    uint64  // CUdeviceptr of the 56-byte prefix
+	prefix    uint64  // CUdeviceptr of the 56-byte prefix of a tree, or key of a leanXMSS job
 	nodes     uint64  // CUdeviceptr of the node buffer
 	nodesSize uint64  // bytes, 0 when there is none
 
-	args  launchArgs
-	lanes [nodeLanes]uint64 // one node on its way back from the device
+	xmssLeaves    uintptr // CUfunction
+	xmssReduce    uintptr // CUfunction
+	xmssNodes     uint64  // CUdeviceptr of the node buffer of leanXMSS jobs
+	xmssNodesSize uint64  // bytes, 0 when there is none
+
+	args launchArgs
 }
 
 // open binds the primary context of the device to the thread and loads the kernel.
@@ -428,6 +492,18 @@ func (s *session) open() error {
 			s.drv.wrap("cuModuleGetFunction", rc))
 	}
 
+	for _, entry := range []struct {
+		function *uintptr
+		name     string
+	}{
+		{&s.xmssLeaves, kernel.EntryXMSSLeaves},
+		{&s.xmssReduce, kernel.EntryXMSSReduce},
+	} {
+		if rc := s.drv.cuModuleGetFunction(entry.function, s.module, entry.name); rc != cuSuccess {
+			return fmt.Errorf("no %s kernel: %w", entry.name, s.drv.wrap("cuModuleGetFunction", rc))
+		}
+	}
+
 	if rc := s.drv.cuMemAlloc(&s.prefix, prefixSize); rc != cuSuccess {
 		return s.drv.wrap("cuMemAlloc_v2", rc)
 	}
@@ -440,9 +516,13 @@ func (s *session) open() error {
 // close releases everything open acquired and hashTree allocated. It runs on the
 // worker thread, after open succeeded or failed.
 func (s *session) close() error {
-	errs := make([]error, 0, 5)
+	errs := make([]error, 0, 6)
 
 	if err := s.freeNodes(); err != nil {
+		errs = append(errs, err)
+	}
+
+	if err := s.freeXMSSNodes(); err != nil {
 		errs = append(errs, err)
 	}
 
@@ -459,7 +539,7 @@ func (s *session) close() error {
 			errs = append(errs, s.drv.wrap("cuModuleUnload", rc))
 		}
 
-		s.module, s.subtree, s.reduce = 0, 0, 0
+		s.module, s.subtree, s.reduce, s.xmssLeaves, s.xmssReduce = 0, 0, 0, 0, 0
 	}
 
 	if s.retained {
@@ -494,7 +574,7 @@ func (s *session) freeNodes() error {
 }
 
 // resizeNodes makes the node buffer size bytes long. It is reallocated only when the
-// size changes: trees of one depth, the normal case, reuse it.
+// size changes: keys over one range of slots, the normal case, reuse it.
 func (s *session) resizeNodes(size uint64) error {
 	if s.nodesSize == size {
 		return nil
@@ -525,32 +605,18 @@ func (s *session) resizeNodes(size uint64) error {
 
 // hashTree runs one job: the subtree kernel writes the root of every subtree to level 0
 // of the node buffer, the reduce kernel hashes each level into the next one behind it,
-// and the nodes of the result are read back.
+// and the nodes of the last level, those of the job, are read back.
 func (s *session) hashTree(ctx context.Context, job gpu.TreeJob) (*gpu.TreeResult, error) {
-	if err := gpu.ValidateSubtreeHeight(s.subtreeHeight, job.Depth); err != nil {
+	layout, err := gpu.NewLayout(job, s.subtreeHeight)
+	if err != nil {
 		return nil, err
-	}
-
-	top := job.Depth - s.subtreeHeight
-	if top > maxTop {
-		return nil, fmt.Errorf("invalid tree depth %d: a subtree height of %d allows up to %d",
-			job.Depth, s.subtreeHeight, s.subtreeHeight+maxTop)
 	}
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	// Level k has subtrees >> k nodes and starts at node offsets[k]; all levels
-	// together are just short of twice the first one.
-	subtrees := uint64(1) << top
-	offsets := make([]uint64, top+1)
-
-	for k := 1; k <= top; k++ {
-		offsets[k] = offsets[k-1] + subtrees>>(k-1)
-	}
-
-	if err := s.resizeNodes(2 * subtrees * nodeSize); err != nil {
+	if err := s.resizeNodes(layout.Nodes() * nodeSize); err != nil {
 		return nil, err
 	}
 
@@ -558,55 +624,35 @@ func (s *session) hashTree(ctx context.Context, job gpu.TreeJob) (*gpu.TreeResul
 		return nil, s.drv.wrap("cuMemcpyHtoD_v2", rc)
 	}
 
-	if err := s.launchSubtrees(ctx, subtrees); err != nil {
+	if err := s.launchSubtrees(ctx, layout); err != nil {
 		return nil, err
 	}
 
-	if err := s.launchReduce(subtrees, offsets); err != nil {
+	if err := s.launchReduce(layout); err != nil {
 		return nil, err
 	}
 
-	result := &gpu.TreeResult{Siblings: make([][32]byte, top)}
+	offset, count := layout.Level(layout.Top())
 
-	var err error
-
-	if result.FirstSubtree, err = s.readNode(0); err != nil {
-		return nil, err
-	}
-
-	for k := range top {
-		if result.Siblings[k], err = s.readNode(offsets[k] + 1); err != nil {
-			return nil, err
-		}
-	}
-
-	if result.Root, err = s.readNode(offsets[top]); err != nil {
-		return nil, err
-	}
-
-	return result, nil
+	return s.readNodes(offset, count)
 }
 
 // launchSubtrees hashes all subtrees into level 0, in parts, and waits for each part.
 // It returns ctx.Err() between two parts when ctx is cancelled: no kernel is running
 // then.
-func (s *session) launchSubtrees(ctx context.Context, subtrees uint64) error {
-	parts := uint64(subtreeParts)
-	if subtrees < subtreeParts {
-		parts = 1
-	}
-
+func (s *session) launchSubtrees(ctx context.Context, layout gpu.Layout) error {
 	s.args.prefix = s.prefix
 	s.args.nodes = s.nodes
-	s.args.count = uint32(subtrees / parts)
-	s.args.height = uint32(s.subtreeHeight)
+	s.args.first = layout.FirstSubtree
+	s.args.height = uint32(layout.SubtreeHeight)
 
-	for part := range parts {
+	for _, part := range layout.Parts(subtreeParts, gpu.MinPartSubtrees) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 
-		s.args.base = uint32(part) * s.args.count
+		s.args.base = part.Base
+		s.args.count = part.Count
 
 		if rc := s.launch(s.subtree, s.args.count, &s.args.subtree[0]); rc != cuSuccess {
 			return fmt.Errorf("the subtree kernel failed to launch: %w",
@@ -623,11 +669,14 @@ func (s *session) launchSubtrees(ctx context.Context, subtrees uint64) error {
 
 // launchReduce hashes every level into the one above it and waits for all of them. The
 // launches queue up on the device in order, so one wait at the end is enough.
-func (s *session) launchReduce(subtrees uint64, offsets []uint64) error {
-	for k := range len(offsets) - 1 {
-		s.args.in = s.nodes + offsets[k]*nodeSize
-		s.args.out = s.nodes + offsets[k+1]*nodeSize
-		s.args.pairs = uint32(subtrees >> (k + 1))
+func (s *session) launchReduce(layout gpu.Layout) error {
+	for k := range layout.Top() {
+		in, _ := layout.Level(k)
+		out, pairs := layout.Level(k + 1)
+
+		s.args.in = s.nodes + in*nodeSize
+		s.args.out = s.nodes + out*nodeSize
+		s.args.pairs = uint32(pairs)
 
 		if rc := s.launch(s.reduce, s.args.pairs, &s.args.reduce[0]); rc != cuSuccess {
 			// Let the launches before this one finish: the buffer they write to may be
@@ -657,19 +706,150 @@ func (s *session) launch(function uintptr, count uint32, params *unsafe.Pointer)
 	return rc
 }
 
-// readNode reads the node at index of the node buffer. The device holds a node as 4
-// lanes; its bytes are the lanes in little-endian order.
-func (s *session) readNode(index uint64) ([32]byte, error) {
-	var node [32]byte
+// readNodes reads count nodes from the node at offset of the node buffer on. The device
+// holds a node as 5 lanes; its bytes are the lanes in little-endian order.
+func (s *session) readNodes(offset, count uint64) (*gpu.TreeResult, error) {
+	lanes := make([]uint64, count*gpu.NodeLanes)
 
-	rc := s.drv.cuMemcpyDtoH(&s.lanes[0], s.nodes+index*nodeSize, nodeSize)
+	rc := s.drv.cuMemcpyDtoH(&lanes[0], s.nodes+offset*nodeSize, uintptr(count*nodeSize))
 	if rc != cuSuccess {
-		return node, s.drv.wrap("cuMemcpyDtoH_v2", rc)
+		return nil, s.drv.wrap("cuMemcpyDtoH_v2", rc)
 	}
 
-	for i, lane := range s.lanes {
-		binary.LittleEndian.PutUint64(node[8*i:], lane)
+	result := &gpu.TreeResult{Nodes: make([]gpu.Node, count)}
+
+	for i := range result.Nodes {
+		result.Nodes[i] = gpu.NodeFromLanes(lanes[i*gpu.NodeLanes:])
 	}
 
-	return node, nil
+	return result, nil
+}
+
+// freeXMSSNodes frees the node buffer of leanXMSS jobs, if there is one.
+func (s *session) freeXMSSNodes() error {
+	if s.xmssNodesSize == 0 {
+		return nil
+	}
+
+	rc := s.drv.cuMemFree(s.xmssNodes)
+	s.xmssNodes, s.xmssNodesSize = 0, 0
+
+	if rc != cuSuccess {
+		return s.drv.wrap("cuMemFree_v2", rc)
+	}
+
+	return nil
+}
+
+// resizeXMSSNodes makes the node buffer of leanXMSS jobs size bytes long. It is
+// reallocated only when the size changes: the jobs of a key, but for its last, are of
+// one size.
+func (s *session) resizeXMSSNodes(size uint64) error {
+	if s.xmssNodesSize == size {
+		return nil
+	}
+
+	if err := s.freeXMSSNodes(); err != nil {
+		return err
+	}
+
+	if rc := s.drv.cuMemAlloc(&s.xmssNodes, uintptr(size)); rc != cuSuccess {
+		s.xmssNodes = 0
+
+		return fmt.Errorf("failed to allocate the leanXMSS node buffer of %d MiB on %s: %w",
+			size/mebibyte, s.info.Name, s.drv.wrap("cuMemAlloc_v2", rc))
+	}
+
+	s.xmssNodesSize = size
+
+	return nil
+}
+
+// hashXMSS runs one leanXMSS job: the leaves kernel writes every leaf below the nodes of
+// the job to level 0 of the node buffer, the reduce kernel hashes each level into the
+// next one behind it, and the nodes of level 10, those of the job, are read back.
+func (s *session) hashXMSS(ctx context.Context, job gpu.XMSSJob) (*gpu.XMSSResult, error) {
+	layout, err := gpu.NewXMSSLayout(job)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if err := s.resizeXMSSNodes(layout.Nodes() * xmssNodeSize); err != nil {
+		return nil, err
+	}
+
+	if rc := s.drv.cuMemcpyHtoD(s.prefix, &job.Key[0], prefixSize); rc != cuSuccess {
+		return nil, s.drv.wrap("cuMemcpyHtoD_v2", rc)
+	}
+
+	s.args.prefix = s.prefix
+	s.args.xmssNodes = s.xmssNodes
+	s.args.xmssFirst = layout.FirstSubtree
+
+	// The leaves in parts, each waited for: between two of them no kernel is running
+	// and a cancelled job stops.
+	for _, part := range layout.Parts(subtreeParts, gpu.MinPartXMSSLeaves) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		s.args.xmssBase = part.Base
+		s.args.xmssCount = part.Count
+
+		if rc := s.launch(s.xmssLeaves, part.Count, &s.args.xmssLeaves[0]); rc != cuSuccess {
+			return nil, fmt.Errorf("the leanXMSS leaves kernel failed to launch: %w",
+				s.drv.wrap("cuLaunchKernel", rc))
+		}
+
+		if rc := s.drv.cuCtxSynchronize(); rc != cuSuccess {
+			return nil, fmt.Errorf("the leanXMSS leaves kernel failed: %w",
+				s.drv.wrap("cuCtxSynchronize", rc))
+		}
+	}
+
+	// The levels queue up on the device in order, so one wait at the end is enough.
+	for k := range layout.Top() {
+		in, _ := layout.Level(k)
+		out, pairs := layout.Level(k + 1)
+
+		s.args.xmssIn = s.xmssNodes + in*xmssNodeSize
+		s.args.xmssOut = s.xmssNodes + out*xmssNodeSize
+		s.args.xmssLevel = uint32(k + 1)
+		s.args.xmssIndex = layout.FirstSubtree >> (k + 1)
+		s.args.xmssPairs = uint32(pairs)
+
+		if rc := s.launch(s.xmssReduce, s.args.xmssPairs, &s.args.xmssReduce[0]); rc != cuSuccess {
+			// Let the launches before this one finish: the buffer they write to may be
+			// freed by the next job. The launch failure is the error to report.
+			_ = s.drv.cuCtxSynchronize()
+
+			return nil, fmt.Errorf("the leanXMSS reduce kernel failed to launch: %w",
+				s.drv.wrap("cuLaunchKernel", rc))
+		}
+	}
+
+	if rc := s.drv.cuCtxSynchronize(); rc != cuSuccess {
+		return nil, fmt.Errorf("the leanXMSS reduce kernel failed: %w",
+			s.drv.wrap("cuCtxSynchronize", rc))
+	}
+
+	offset, count := layout.Level(layout.Top())
+	lanes := make([]uint64, count*gpu.XMSSNodeLanes)
+
+	rc := s.drv.cuMemcpyDtoH(&lanes[0], s.xmssNodes+offset*xmssNodeSize, uintptr(count*xmssNodeSize))
+	if rc != cuSuccess {
+		return nil, s.drv.wrap("cuMemcpyDtoH_v2", rc)
+	}
+
+	result := &gpu.XMSSResult{Nodes: make([]gpu.XMSSNode, count)}
+
+	for i := range result.Nodes {
+		result.Nodes[i] = gpu.XMSSNodeFromLanes(lanes[i*gpu.XMSSNodeLanes:])
+	}
+
+	return result, nil
 }

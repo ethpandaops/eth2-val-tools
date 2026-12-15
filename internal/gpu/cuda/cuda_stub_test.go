@@ -34,5 +34,5 @@ func TestStubProvider(t *testing.T) {
 	_, err = gpu.NewRegistry(log, provider).Resolve(t.Context(), "cuda")
 	require.ErrorContains(t, err, reason)
 
-	require.Equal(t, 6, DefaultSubtreeHeight)
+	require.Equal(t, 10, DefaultSubtreeHeight)
 }

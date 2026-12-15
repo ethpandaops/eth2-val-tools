@@ -33,7 +33,7 @@ DOCKER_BUILD_FLAGS ?=
 # nvcc output can depend on the host architecture, so the container always runs as amd64.
 DOCKER_BUILD := $(DOCKER) build --platform linux/amd64 $(DOCKER_BUILD_FLAGS)
 
-SOURCES := platform.h vrf.h vrf.cu
+SOURCES := platform.h vrf.h xmss.h vrf.cu
 FATBIN  := $(OUT_DIR)/vrf.fatbin.gz
 SUMFILE := $(OUT_DIR)/SOURCE.sha256
 

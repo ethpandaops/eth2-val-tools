@@ -31,6 +31,22 @@ func openRecordFile(path string, size int) (*recordFile, error) {
 	return &recordFile{f: f, size: size}, nil
 }
 
+// openRecordFileForRead opens the file at path for reading records of the given size.
+// The file must exist.
+func openRecordFileForRead(path string, size int) (*recordFile, error) {
+	if size <= 0 {
+		return nil, fmt.Errorf("invalid record size %d", size)
+	}
+
+	//nolint:gosec // G304: the path is the file the caller asked for.
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+
+	return &recordFile{f: f, size: size}, nil
+}
+
 func (r *recordFile) offset(index uint64) int64 {
 	return int64(index) * int64(r.size)
 }
@@ -50,6 +66,26 @@ func (r *recordFile) Read(index uint64) ([]byte, error) {
 	}
 
 	return record, nil
+}
+
+// ReadAt returns the n bytes at the given offset within record index. Bytes that are not
+// within the file are zero.
+func (r *recordFile) ReadAt(index uint64, offset, n int) ([]byte, error) {
+	if offset < 0 || n < 0 || offset > r.size || n > r.size-offset {
+		return nil, fmt.Errorf("%d bytes at offset %d are not within a record of %d bytes of %s",
+			n, offset, r.size, r.f.Name())
+	}
+
+	data := make([]byte, n)
+
+	read, err := r.f.ReadAt(data, r.offset(index)+int64(offset))
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("failed to read record %d: %w", index, err)
+	}
+
+	clear(data[read:])
+
+	return data, nil
 }
 
 // Write stores record index, which must have the record size of the file.
@@ -90,6 +126,16 @@ func (r *recordFile) Grow(records uint64) error {
 	}
 
 	return r.f.Truncate(size)
+}
+
+// Sync commits what was written to the file to its storage.
+func (r *recordFile) Sync() error {
+	return r.f.Sync()
+}
+
+// Name is the path the file was opened with.
+func (r *recordFile) Name() string {
+	return r.f.Name()
 }
 
 // Close closes the file.

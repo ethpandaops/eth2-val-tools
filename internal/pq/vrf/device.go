@@ -2,10 +2,12 @@ package vrf
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq"
 )
 
 type deviceHasher struct {
@@ -14,9 +16,12 @@ type deviceHasher struct {
 
 var _ Hasher = (*deviceHasher)(nil)
 
-// NewDeviceHasher returns the hasher that hashes trees on a GPU worker. Every result
-// is verified: the first subtree is hashed again on the CPU, and the root must follow
-// from it and the siblings the GPU returned. Close closes the worker.
+// NewDeviceHasher returns the hasher that hashes keys on a GPU worker. The worker
+// hashes the nodes of the cached layer that are whole subtrees of slots of the range;
+// the CPU hashes the nodes at the ends of the range that are not, and the levels above
+// the layer. Every result of the worker is verified: three of its nodes are hashed
+// again on the CPU. A range whose layer is below the subtree height of the worker is
+// hashed on the CPU, which takes a moment. Close closes the worker.
 func NewDeviceHasher(worker gpu.Worker) Hasher {
 	return &deviceHasher{worker: worker}
 }
@@ -33,52 +38,78 @@ func (*deviceHasher) UsesCPU() bool {
 	return false
 }
 
-// TreeState implements Hasher.
-func (h *deviceHasher) TreeState(ctx context.Context, seed [32]byte, depth int) (State, error) {
-	if err := validateDepth(depth); err != nil {
-		return State{}, err
+// Key implements Hasher.
+func (h *deviceHasher) Key(ctx context.Context, seed [32]byte, slots pq.Range) (Key, error) {
+	if err := slots.Validate(); err != nil {
+		return Key{}, err
 	}
 
-	subtreeHeight := h.worker.SubtreeHeight()
-	if err := gpu.ValidateSubtreeHeight(subtreeHeight, depth); err != nil {
-		return State{}, err
+	t := newTree(seed, slots)
+	height := LayerHeight(slots)
+
+	// The nodes of the layer from first to last, of which those from whole on, count
+	// of them, have no slot outside the range below them.
+	first, last := t.first>>height, t.last>>height
+	whole, end := first, last+1
+
+	if t.first != first<<height {
+		whole++
 	}
 
-	result, err := h.worker.HashTree(ctx, gpu.TreeJob{Prefix: KernelPrefix(seed), Depth: depth})
+	if t.last+1 != end<<height {
+		end--
+	}
+
+	if height < h.worker.SubtreeHeight() || whole >= end {
+		return ComputeKey(ctx, seed, slots)
+	}
+
+	count := end - whole
+
+	result, err := h.worker.HashTree(ctx, gpu.TreeJob{
+		Prefix: KernelPrefix(seed),
+		Height: height,
+		First:  whole,
+		Count:  int(count),
+	})
 	if err != nil {
-		return State{}, err
+		return Key{}, err
 	}
 
 	if result == nil {
-		return State{}, errors.New("gpu returned no result")
+		return Key{}, errors.New("gpu returned no result")
 	}
 
-	if top := depth - subtreeHeight; len(result.Siblings) != top {
-		return State{}, fmt.Errorf("gpu returned %d siblings, want %d", len(result.Siblings), top)
+	if uint64(len(result.Nodes)) != count {
+		return Key{}, fmt.Errorf("gpu returned %d nodes, want %d", len(result.Nodes), count)
 	}
 
-	state, err := ComputeState(ctx, seed, subtreeHeight)
-	if err != nil {
-		return State{}, err
+	// The first, the last and one node between them that the nodes themselves pick.
+	pick := binary.LittleEndian.Uint64(result.Nodes[count/2][:]) % count
+
+	for _, i := range [...]uint64{0, count - 1, pick} {
+		if err := ctx.Err(); err != nil {
+			return Key{}, err
+		}
+
+		if want := t.node(height, whole+i); result.Nodes[i] != want {
+			return Key{}, fmt.Errorf("gpu hashed node %d at height %d to %x, cpu to %x",
+				whole+i, height, result.Nodes[i], want)
+		}
 	}
 
-	if result.FirstSubtree != state.Root {
-		return State{}, fmt.Errorf("gpu hashed the first subtree to %x, cpu to %x",
-			result.FirstSubtree, state.Root)
+	layer := make([]Value, last-first+1)
+	copy(layer[whole-first:], result.Nodes)
+
+	if whole != first {
+		layer[0] = t.node(height, first)
 	}
 
-	for _, sibling := range result.Siblings {
-		state.Root = HashPair(state.Root, sibling)
+	if end != last+1 {
+		layer[last-first] = t.node(height, last)
 	}
 
-	if result.Root != state.Root {
-		return State{}, fmt.Errorf("gpu hashed the tree to %x, its siblings give %x",
-			result.Root, state.Root)
-	}
-
-	state.Siblings = append(state.Siblings, result.Siblings...)
-
-	return state, nil
+	return t.key(layer), nil
 }
 
 // Close implements Hasher.

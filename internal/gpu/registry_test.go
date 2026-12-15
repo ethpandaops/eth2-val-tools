@@ -368,9 +368,9 @@ func TestRegistryResolvedDevicesOpen(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, devices, 1)
 
-	worker, err := devices[0].Open(t.Context(), log, gpu.Options{SubtreeHeight: 3})
+	worker, err := devices[0].Open(t.Context(), log, gpu.Options{SubtreeHeight: 13})
 	require.NoError(t, err)
 	assert.Equal(t, "cuda:0", worker.Info().ID())
-	assert.Equal(t, 3, worker.SubtreeHeight())
+	assert.Equal(t, 13, worker.SubtreeHeight())
 	require.NoError(t, worker.Close())
 }

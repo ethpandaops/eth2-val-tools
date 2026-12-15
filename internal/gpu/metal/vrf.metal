@@ -95,68 +95,97 @@ static inline void il(ulong v, thread uint &e, thread uint &o) {
     o = squeeze(lo >> 1) | (squeeze(hi >> 1) << 16);
 }
 
-static inline void leaf(constant uint *sl, ulong index, thread uint *out) {
+// A node is 40 bytes: the 5 lanes e[0..4], o[0..4], stored as 10 words, e and o of each
+// lane in turn.
+
+// SHAKE256_40("VRF_LEAF" | secret | le64(index)). The secret is 5 lanes of the squeezed
+// stream: se and so hold the e and o words of each lane.
+static inline void leaf(thread uint *se, thread uint *so, ulong index, thread uint *out) {
     uint e[25], o[25];
     for (int k = 0; k < 25; k++) { e[k] = 0; o[k] = 0; }
-    for (int k = 0; k < 7; k++) { e[k] = sl[2 * k]; o[k] = sl[2 * k + 1]; }
-    uint ie, io;
-    il(index << 16, ie, io);
-    e[5] ^= ie; o[5] ^= io;
-    il(index >> 48, ie, io);
-    e[6] ^= ie; o[6] ^= io;
-    o[16] = 0x80000000u;
-    keccak_f(e, o);
-    uint t[8] = {e[0], o[0], e[1], o[1], e[2], o[2], e[3], o[3]};
-    for (int k = 0; k < 25; k++) { e[k] = 0; o[k] = 0; }
     e[0] = 0xa9bafaceu; o[0] = 0x10023111u;
-    for (int k = 0; k < 4; k++) { e[1 + k] = t[2 * k]; o[1 + k] = t[2 * k + 1]; }
-    il(index, ie, io);
-    e[5] = ie; o[5] = io;
-    e[6] = 1u;
+    for (int k = 0; k < 5; k++) { e[1 + k] = se[k]; o[1 + k] = so[k]; }
+    il(index, e[6], o[6]);
+    // The byte 0x1f of SHAKE256 at bit 0 of lane 7.
+    e[7] = 0x7u; o[7] = 0x3u;
     o[16] = 0x80000000u;
     keccak_f(e, o);
-    for (int k = 0; k < 4; k++) { out[2 * k] = e[k]; out[2 * k + 1] = o[k]; }
+    for (int k = 0; k < 5; k++) { out[2 * k] = e[k]; out[2 * k + 1] = o[k]; }
 }
 
+// SHAKE256_40(l | r).
 static inline void pair(thread uint *l, thread uint *r, thread uint *out) {
     uint e[25], o[25];
     for (int k = 0; k < 25; k++) { e[k] = 0; o[k] = 0; }
-    for (int k = 0; k < 4; k++) { e[k] = l[2 * k]; o[k] = l[2 * k + 1]; e[4 + k] = r[2 * k]; o[4 + k] = r[2 * k + 1]; }
-    e[8] = 1u;
+    for (int k = 0; k < 5; k++) {
+        e[k] = l[2 * k]; o[k] = l[2 * k + 1];
+        e[5 + k] = r[2 * k]; o[5 + k] = r[2 * k + 1];
+    }
+    // The byte 0x1f of SHAKE256 at bit 0 of lane 10.
+    e[10] = 0x7u; o[10] = 0x3u;
     o[16] = 0x80000000u;
     keccak_f(e, o);
-    for (int k = 0; k < 4; k++) { out[2 * k] = e[k]; out[2 * k + 1] = o[k]; }
+    for (int k = 0; k < 5; k++) { out[2 * k] = e[k]; out[2 * k + 1] = o[k]; }
 }
 
+// Thread tid writes the root of subtree t = first + base + tid (leaves t << SUBH up to
+// ((t + 1) << SUBH) - 1) to node base + tid of out. SUBH is at least 10: the secrets of
+// the 2^10 leaves of a batch are the first 1024 * 40 bytes of
+// SHAKE256("VRF_SECRET" | seed | le64(batch)), read lane by lane from the squeezed
+// state, which is permuted again when its rate of 17 lanes is used up.
 kernel void subtree(constant uint *sl [[buffer(0)]], device uint *out [[buffer(1)]],
-                    constant uint &base [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
-    uint t = base + tid;
-    uint lvl[SUBH][8];
-    uint root[8];
-    ulong first = (ulong)t << SUBH;
-    for (uint i = 0; i < (1u << SUBH); i++) {
-        uint n[8];
-        leaf(sl, first + i, n);
-        bool stored = false;
-        for (int j = 0; j < SUBH; j++) {
-            if (!stored) {
-                if (((i >> j) & 1) == 0) {
-                    for (int k = 0; k < 8; k++) lvl[j][k] = n[k];
-                    stored = true;
-                } else {
-                    pair(lvl[j], n, n);
+                    constant uint &base [[buffer(2)]], constant uint &first [[buffer(3)]],
+                    uint tid [[thread_position_in_grid]]) {
+    uint slot = base + tid;
+    uint t = first + slot;
+    uint lvl[SUBH][10];
+    uint root[10];
+    ulong start = (ulong)t << SUBH;
+    ulong batch = (ulong)t << (SUBH - 10);
+    uint i = 0;
+    for (uint b = 0; b < (1u << (SUBH - 10)); b++) {
+        uint e[25], o[25];
+        for (int k = 0; k < 25; k++) { e[k] = 0; o[k] = 0; }
+        for (int k = 0; k < 7; k++) { e[k] = sl[2 * k]; o[k] = sl[2 * k + 1]; }
+        uint ie, io;
+        il((batch + b) << 16, ie, io);
+        e[5] ^= ie; o[5] ^= io;
+        il((batch + b) >> 48, ie, io);
+        e[6] ^= ie; o[6] ^= io;
+        o[16] = 0x80000000u;
+        keccak_f(e, o);
+        uint pos = 0;
+        for (uint s = 0; s < 1024u; s++, i++) {
+            uint se[5], so[5];
+            for (int k = 0; k < 5; k++) {
+                if (pos == 17u) { keccak_f(e, o); pos = 0; }
+                se[k] = e[pos];
+                so[k] = o[pos];
+                pos++;
+            }
+            uint n[10];
+            leaf(se, so, start + i, n);
+            bool stored = false;
+            for (int j = 0; j < SUBH; j++) {
+                if (!stored) {
+                    if (((i >> j) & 1) == 0) {
+                        for (int k = 0; k < 10; k++) lvl[j][k] = n[k];
+                        stored = true;
+                    } else {
+                        pair(lvl[j], n, n);
+                    }
                 }
             }
+            if (!stored) { for (int k = 0; k < 10; k++) root[k] = n[k]; }
         }
-        if (!stored) { for (int k = 0; k < 8; k++) root[k] = n[k]; }
     }
-    for (int k = 0; k < 8; k++) out[8 * t + k] = root[k];
+    for (int k = 0; k < 10; k++) out[10 * slot + k] = root[k];
 }
 
 kernel void reduce(device const uint *in [[buffer(0)]], device uint *out [[buffer(1)]],
                    uint i [[thread_position_in_grid]]) {
-    uint l[8], r[8], o[8];
-    for (int k = 0; k < 8; k++) { l[k] = in[16 * i + k]; r[k] = in[16 * i + 8 + k]; }
+    uint l[10], r[10], o[10];
+    for (int k = 0; k < 10; k++) { l[k] = in[20 * i + k]; r[k] = in[20 * i + 10 + k]; }
     pair(l, r, o);
-    for (int k = 0; k < 8; k++) out[8 * i + k] = o[k];
+    for (int k = 0; k < 10; k++) out[10 * i + k] = o[k];
 }

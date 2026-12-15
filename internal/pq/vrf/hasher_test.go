@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/ethpandaops/eth2-val-tools/internal/pq"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/vrf"
 )
 
@@ -18,22 +19,22 @@ func TestCPUHasher(t *testing.T) {
 	assert.Equal(t, "cpu", hasher.Name())
 	assert.True(t, hasher.UsesCPU())
 
-	for _, depth := range []int{1, 8, 12} {
-		state, err := hasher.TreeState(ctx, seed, depth)
+	for _, slots := range []pq.Range{{Last: 0}, {First: 100, Last: 4000}, {Last: 1<<18 - 1}} {
+		key, err := hasher.Key(ctx, seed, slots)
 		require.NoError(t, err)
 
-		want, err := vrf.ComputeState(ctx, seed, depth)
+		want, err := vrf.ComputeKey(ctx, seed, slots)
 		require.NoError(t, err)
-		assert.Equal(t, want, state, "depth %d", depth)
+		assert.Equal(t, want, key, "slots %s", slots)
 	}
 
-	_, err := hasher.TreeState(ctx, seed, vrf.TreeDepth+1)
-	require.ErrorContains(t, err, "invalid VRF tree depth")
+	_, err := hasher.Key(ctx, seed, pq.Range{First: 1})
+	require.ErrorContains(t, err, "the last index is before the first")
 
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
 
-	_, err = hasher.TreeState(cancelled, seed, 8)
+	_, err = hasher.Key(cancelled, seed, pq.Range{Last: 255})
 	require.ErrorIs(t, err, context.Canceled)
 
 	require.NoError(t, hasher.Close())

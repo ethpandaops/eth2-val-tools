@@ -8,24 +8,42 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/erc8517"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/keygen"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/vrf"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq/xmss"
 )
 
-// pqKeysWarning is printed before VRF trees are hashed, as the old tool printed it.
+// pqKeysWarning is printed before keys are built over a full range.
 const pqKeysWarning = `
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-!!  WARNING: POST-QUANTUM KEY GENERATION TAKES A LONG TIME                    !!
+!!  WARNING: KEYS OVER A FULL RANGE TAKE A LONG TIME                          !!
 !!                                                                            !!
-!!  Every validator has a VRF tree of 2^31 leaves, 6.4 billion hashes:        !!
-!!  minutes per validator on all cores of a fast machine,                     !!
-!!  hours for a few hundred validators.                                      !!
-!!  The run can be stopped and started again: finished keys are kept.         !!
+!!  A leanXMSS key over all 2^32 leaves takes minutes on a fast gpu, hours    !!
+!!  on a slow one, and more than a day on one core of a machine without gpu.  !!
+!!  A VRF key over all 2^32 slots takes seconds on a gpu and minutes on all   !!
+!!  cores of a fast machine.                                                  !!
+!!  Keys of a testnet are built over a range: --xmss-leaves and --vrf-slots.  !!
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 `
+
+// Names and help texts of the range flags.
+const (
+	xmssLeavesFlag  = "xmss-leaves"
+	vrfSlotsFlag    = "vrf-slots"
+	xmssLeavesUsage = "Leaves the leanXMSS keys are built over: first:last, both included, " +
+		"or full. The public key of an account depends on the range: use the range of the " +
+		"network. full is the key of the specification: minutes per account on a fast GPU, " +
+		"more than a day per account without one."
+	vrfSlotsUsage = "Slots the VRF keys of validators are built over: first:last, both " +
+		"included, or full. The VRF root of an account depends on the range: use the range " +
+		"of the network. full is the key of the specification and hashes 2^32 slots per " +
+		"account."
+)
 
 // The --gpu values that take whatever GPU works: see lenientSelector.
 const (
@@ -41,25 +59,26 @@ type pqKeysOptions struct {
 	chainID          uint64
 	role             string
 	outLoc           string
+	xmssLeaves       string
 	vrf              bool
+	vrfSlots         string
 	keystores        bool
 	xmssCache        bool
 	maxParallel      int
 	gpu              string
 	gpuSubtreeHeight int
-	vrfDepth         int
 }
 
 // newPQKeysCmd creates the pq-keys command, which generates the post-quantum keys of
-// a range of accounts. registry provides the GPUs when VRF trees are hashed.
+// a range of accounts. registry provides the GPUs the keys are hashed on.
 func newPQKeysCmd(log logrus.FieldLogger, registry func() gpu.Registry) *cobra.Command {
 	var opts pqKeysOptions
 
 	cmd := &cobra.Command{
 		Use: "pq-keys",
 		Short: "Generate the post-quantum keys of a range of accounts: ERC-8519 keystores, " +
-			"leanXMSS public keys, VRF roots and VRF tree states. SLOW: every validator's " +
-			"VRF tree takes minutes.",
+			"leanXMSS public keys and tree caches, VRF roots and VRF caches, over a range " +
+			"of leanXMSS leaves and a range of VRF slots.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runPQKeys(cmd, log.WithField("command", "pq-keys"), registry, &opts)
@@ -75,40 +94,54 @@ func newPQKeysCmd(log logrus.FieldLogger, registry func() gpu.Registry) *cobra.C
 		"EIP-155 chain ID (DEPOSIT_CHAIN_ID) of the network the keys are used on, e.g. 1 "+
 			"for mainnet.")
 	flags.StringVar(&opts.role, "role", erc8517.RoleValidator.String(),
-		"Role of the accounts: validator or builder. Builders have no VRF tree.")
+		"Role of the accounts: validator or builder. Builders have no VRF key.")
 	opts.accounts.register(flags, nounAccountIndex)
 	flags.StringVar(&opts.outLoc, "out-loc", defaultOutLoc,
 		"Path of the output data: the key files, and the keys and secrets dirs of the "+
 			"keystores. An existing output is completed, not overwritten.")
+	flags.StringVar(&opts.xmssLeaves, xmssLeavesFlag, "", xmssLeavesUsage)
 	flags.BoolVar(&opts.vrf, "vrf", true,
-		"Hash the VRF tree of every validator, for its VRF root and its VRF tree state. "+
+		"Hash the VRF key of every validator, for its VRF root and its VRF cache. "+
 			"Disable to only get public keys and keystores.")
+	flags.StringVar(&opts.vrfSlots, vrfSlotsFlag, "", vrfSlotsUsage)
 	flags.BoolVar(&opts.keystores, "keystores", true,
 		"Write an ERC-8519 keystore and its password for every account.")
 	flags.BoolVar(&opts.xmssCache, "xmss-cache", true,
-		"Write the leanXMSS tree cache of every account: its top tree and the two bottom "+
-			"trees it signs in first, which a validator client loads instead of building them.")
+		"Write the leanXMSS tree cache of every account, which a validator client loads "+
+			"instead of building the key.")
 	// Not registerMaxParallel: the old tool described the flag of this command in
 	// its own words.
 	flags.IntVar(&opts.maxParallel, "max-parallel", runtime.NumCPU(),
 		"Configure maximum number of worker routines deriving public keys.")
 	flags.StringVar(&opts.gpu, "gpu", gpuSelectorAuto,
-		"GPUs to hash the VRF trees on: auto (all GPUs of the first of metal, cuda and "+
+		"GPUs to hash the leanXMSS and VRF keys on: auto (all GPUs of the first of metal, cuda and "+
 			"opencl this machine has, else the cpu), off, all, metal, cuda, opencl, or "+
 			"devices like cuda:0,opencl:1 (see the devices command).")
 	flags.IntVar(&opts.gpuSubtreeHeight, "gpu-subtree-height", 0,
 		"Height of the subtrees each GPU thread hashes on its own, to tune the GPU "+
-			"throughput. 0 is the default of the GPU kind.")
-	flags.IntVar(&opts.vrfDepth, "vrf-depth", 0,
-		"Depth of the VRF trees. For tests only: keys of any other depth than the full "+
-			"one are not valid. 0 is the full depth.")
+			"throughput: 10 to 16. 0 is the default of the GPU kind.")
 
 	// The flags were just defined, which is all these calls can fail on.
 	_ = flags.MarkHidden("gpu-subtree-height")
-	_ = flags.MarkHidden("vrf-depth")
 	_ = cmd.MarkFlagRequired("chain-id")
+	_ = cmd.MarkFlagRequired(xmssLeavesFlag)
 
 	return cmd
+}
+
+// parseRangeFlag parses the value of a range flag, which has no default: a key over
+// another range is another key, so the range is always the caller's choice.
+func parseRangeFlag(flags *pflag.FlagSet, name, value string) (pq.Range, error) {
+	if !flags.Changed(name) {
+		return pq.Range{}, fmt.Errorf("--%s is not set", name)
+	}
+
+	r, err := pq.ParseRange(value)
+	if err != nil {
+		return pq.Range{}, fmt.Errorf("bad --%s: %w", name, err)
+	}
+
+	return r, nil
 }
 
 func runPQKeys(
@@ -131,6 +164,28 @@ func runPQKeys(
 		return err
 	}
 
+	leaves, err := parseRangeFlag(cmd.Flags(), xmssLeavesFlag, opts.xmssLeaves)
+	if err != nil {
+		return err
+	}
+
+	// Builders have no VRF key: no range is asked for.
+	withVRF := opts.vrf && role == erc8517.RoleValidator
+
+	var slots pq.Range
+
+	if withVRF {
+		if !cmd.Flags().Changed(vrfSlotsFlag) {
+			return fmt.Errorf(
+				"--%s is not set: validators have a VRF key, give its slots or pass --vrf=false",
+				vrfSlotsFlag)
+		}
+
+		if slots, err = parseRangeFlag(cmd.Flags(), vrfSlotsFlag, opts.vrfSlots); err != nil {
+			return err
+		}
+	}
+
 	seed, err := mnemonicSeed("bad mnemonic", opts.mnemonic, opts.passphrase)
 	if err != nil {
 		return err
@@ -143,8 +198,9 @@ func runPQKeys(
 		AccountMin:  opts.accounts.min,
 		AccountMax:  opts.accounts.max,
 		OutDir:      opts.outLoc,
+		Leaves:      leaves,
 		VRF:         opts.vrf,
-		VRFDepth:    opts.vrfDepth,
+		VRFSlots:    slots,
 		Keystores:   opts.keystores,
 		XMSSCache:   opts.xmssCache,
 		MaxParallel: opts.maxParallel,
@@ -153,7 +209,7 @@ func runPQKeys(
 	// New does nothing but validate: this reports a flag the generator rejects, or a
 	// build that cannot derive leanXMSS keys, before the banner is printed and a GPU
 	// is opened.
-	if _, err := keygen.New(log, cfg, nil); err != nil {
+	if _, err := keygen.New(log, cfg, nil, nil); err != nil {
 		return err
 	}
 
@@ -162,23 +218,40 @@ func runPQKeys(
 		return err
 	}
 
-	log.WithFields(logrus.Fields{
-		"source_min": opts.accounts.min,
-		"source_max": opts.accounts.max,
-		"chain_id":   opts.chainID,
-		"role":       role.String(),
-		"out_loc":    opts.outLoc,
-	}).Debug("generating post-quantum keys")
+	fields := logrus.Fields{
+		"source_min":  opts.accounts.min,
+		"source_max":  opts.accounts.max,
+		"chain_id":    opts.chainID,
+		"role":        role.String(),
+		"out_loc":     opts.outLoc,
+		"xmss_leaves": leaves.String(),
+	}
 
-	var hashers []vrf.Hasher
+	if withVRF {
+		fields["vrf_slots"] = slots.String()
+	}
 
-	// Builders have no VRF tree: no GPU is looked for or opened for them.
-	if opts.vrf && role == erc8517.RoleValidator {
+	log.WithFields(fields).Debug("generating post-quantum keys")
+
+	if leaves.Full() || (withVRF && slots.Full()) {
 		if _, err := fmt.Fprint(cmd.ErrOrStderr(), pqKeysWarning); err != nil {
 			return fmt.Errorf("failed to write the warning: %w", err)
 		}
+	}
 
-		hashers, err = openHashers(ctx, log, registry(), opts.gpu, opts.gpuSubtreeHeight)
+	// A GPU hashes the nodes of a leanXMSS key that have all their 1024 leaves in the
+	// range. A key without such a node is built on the CPU in no time.
+	_, wholeNodes := xmss.WholeNodes(leaves)
+	xmssOnGPU := wholeNodes > 0
+
+	var (
+		hashers  []vrf.Hasher
+		builders []xmss.Builder
+	)
+
+	// No GPU is looked for or opened when none would hash anything.
+	if withVRF || xmssOnGPU {
+		workers, err := openWorkers(ctx, log, registry(), opts.gpu, opts.gpuSubtreeHeight)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
@@ -187,17 +260,24 @@ func runPQKeys(
 			return fmt.Errorf("failed to open the gpu: %w", err)
 		}
 
-		// The generator closes no hasher it is given.
-		defer closeHashers(log, hashers)
+		// The generator closes none of the GPUs it hashes on.
+		defer closeWorkers(log, workers)
 
-		if len(hashers) > 0 {
-			log.Infof("hashing VRF trees on the gpu (%s)", hasherNames(hashers))
-		} else {
-			log.Info("hashing VRF trees on the cpu: no gpu in use, expect minutes per validator")
+		for _, worker := range workers {
+			if withVRF {
+				hashers = append(hashers, vrf.NewDeviceHasher(worker))
+			}
+
+			if xmssOnGPU {
+				builders = append(builders, xmss.NewDeviceBuilder(worker))
+			}
 		}
+
+		logHashing(log, "VRF", withVRF, workers)
+		logHashing(log, "leanXMSS", xmssOnGPU, workers)
 	}
 
-	generator, err := keygen.New(log, cfg, hashers)
+	generator, err := keygen.New(log, cfg, hashers, builders)
 	if err != nil {
 		return err
 	}
@@ -225,7 +305,7 @@ func (o *pqKeysOptions) validateGPUSubtreeHeight() error {
 		return nil
 	}
 
-	return gpu.ValidateSubtreeHeight(o.gpuSubtreeHeight, gpu.MaxSubtreeHeight)
+	return gpu.ValidateSubtreeHeight(o.gpuSubtreeHeight)
 }
 
 // lenientSelector reports whether a --gpu value names no backend and no device, only
@@ -243,36 +323,48 @@ func lenientSelector(selector string) bool {
 	return true
 }
 
-// openHashers resolves a --gpu value and opens a VRF hasher on every GPU it selects.
-// No hasher means that the trees are hashed on the CPU. A GPU that cannot be opened
-// is an error when the selector names a backend or a device, and is skipped with a
-// warning for "auto" and "all". On an error no GPU is left open; otherwise the caller
-// closes the hashers.
-func openHashers(
+// logHashing says where the keys of one kind are hashed, when keys of that kind are
+// hashed on a GPU of this run or would be if it had one.
+func logHashing(log logrus.FieldLogger, kind string, onGPU bool, workers []gpu.Worker) {
+	switch {
+	case !onGPU:
+	case len(workers) > 0:
+		log.Infof("hashing %s keys on the gpu (%s)", kind, workerNames(workers))
+	default:
+		log.Infof("hashing %s keys on the cpu: no gpu in use", kind)
+	}
+}
+
+// openWorkers resolves a --gpu value and opens a worker on every GPU it selects. No
+// worker means that the keys are hashed on the CPU. A GPU that cannot be opened is an
+// error when the selector names a backend or a device, and is skipped with a warning
+// for "auto" and "all". On an error no GPU is left open; otherwise the caller closes
+// the workers.
+func openWorkers(
 	ctx context.Context, log logrus.FieldLogger, registry gpu.Registry,
 	selector string, subtreeHeight int,
-) ([]vrf.Hasher, error) {
+) ([]gpu.Worker, error) {
 	devices, err := registry.Resolve(ctx, selector)
 	if err != nil {
 		return nil, err
 	}
 
 	lenient := lenientSelector(selector)
-	hashers := make([]vrf.Hasher, 0, len(devices))
+	workers := make([]gpu.Worker, 0, len(devices))
 
 	for _, device := range devices {
 		id := device.Info().ID()
 
 		worker, err := device.Open(ctx, log, gpu.Options{SubtreeHeight: subtreeHeight})
 		if err == nil {
-			hashers = append(hashers, vrf.NewDeviceHasher(worker))
+			workers = append(workers, worker)
 
 			continue
 		}
 
 		// A cancelled run is not a GPU to skip.
 		if ctxErr := ctx.Err(); ctxErr != nil || !lenient {
-			closeHashers(log, hashers)
+			closeWorkers(log, workers)
 
 			if ctxErr != nil {
 				return nil, ctxErr
@@ -285,24 +377,32 @@ func openHashers(
 			Warnf("not using %s (%s): failed to open it", id, device.Info().Name)
 	}
 
-	return hashers, nil
+	return workers, nil
 }
 
-// closeHashers closes hashers, and with them the GPU workers they hash on.
-func closeHashers(log logrus.FieldLogger, hashers []vrf.Hasher) {
-	for _, hasher := range hashers {
-		if err := hasher.Close(); err != nil {
-			log.WithError(err).Warnf("failed to close %s", hasher.Name())
+// workerName is the name of the GPU of a worker for log lines, as its hasher and its
+// builder name it.
+func workerName(worker gpu.Worker) string {
+	info := worker.Info()
+
+	return info.ID() + " (" + info.Name + ")"
+}
+
+// closeWorkers closes the GPU workers.
+func closeWorkers(log logrus.FieldLogger, workers []gpu.Worker) {
+	for _, worker := range workers {
+		if err := worker.Close(); err != nil {
+			log.WithError(err).Warnf("failed to close %s", workerName(worker))
 		}
 	}
 }
 
-// hasherNames joins the names of hashers for a log line.
-func hasherNames(hashers []vrf.Hasher) string {
-	names := make([]string, 0, len(hashers))
+// workerNames joins the names of the GPUs of workers for a log line.
+func workerNames(workers []gpu.Worker) string {
+	names := make([]string, 0, len(workers))
 
-	for _, hasher := range hashers {
-		names = append(names, hasher.Name())
+	for _, worker := range workers {
+		names = append(names, workerName(worker))
 	}
 
 	return strings.Join(names, ", ")

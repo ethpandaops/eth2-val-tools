@@ -205,7 +205,7 @@ func TestCommands(t *testing.T) {
 	// The order is the order the old tool registered its commands in, new ones after.
 	assert.Equal(t, []string{
 		"keystores", "mnemonic", "deposit-data", "pubkeys", "bls-address-change", "pq-seeds",
-		"pq-keys", "devices", "version",
+		"pq-keys", "pq-registration", "devices", "version",
 	}, commandNames(t))
 
 	root := newRoot(io.Discard).command()

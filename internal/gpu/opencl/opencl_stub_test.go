@@ -22,7 +22,7 @@ func TestStubProvider(t *testing.T) {
 	require.ErrorIs(t, err, errUnsupported)
 	require.Empty(t, devices)
 
-	require.Equal(t, 8, DefaultSubtreeHeight)
+	require.Equal(t, 10, DefaultSubtreeHeight)
 	require.Equal(t, "ETH2_VAL_TOOLS_OPENCL_DARWIN", EnvDarwin)
 	require.Equal(t, "ETH2_VAL_TOOLS_OPENCL_CPU", EnvCPU)
 }

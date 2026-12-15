@@ -11,6 +11,8 @@ import (
 
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu"
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu/gputest"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq/vrf"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq/xmss"
 )
 
 const gibibyte = 1 << 30
@@ -169,7 +171,7 @@ func TestDevicesSelftest(t *testing.T) {
 			res.stdout)
 
 		assert.EqualValues(t, 3, f.counts.opened.Load())
-		assert.EqualValues(t, 3, f.counts.trees.Load(), "one tree per device")
+		assert.EqualValues(t, 3, f.counts.trees.Load(), "one job per device")
 		f.counts.requireAllClosedOnce(t)
 		// The devices are opened with the subtree height of their backend.
 		assert.Equal(t, []int{0, 0, 0}, f.counts.openedHeights())
@@ -178,7 +180,7 @@ func TestDevicesSelftest(t *testing.T) {
 	t.Run("failures", func(t *testing.T) {
 		f := newDevicesFixture()
 		f.cuda[0].openErr = errors.New("out of memory")
-		f.cuda[1].corruptRoot = true
+		f.cuda[1].corruptNode = true
 
 		res := runWithProviders(t.Context(), f.providers, "devices", "--selftest")
 
@@ -190,10 +192,10 @@ func TestDevicesSelftest(t *testing.T) {
 		assert.Equal(t,
 			"cuda:0    Reference GPU  24576 MiB  error: failed to open the gpu: out of memory",
 			lines[0])
-		// What the device hasher says when the root does not follow from the siblings.
+		// What the device hasher says when a node is not the one the CPU hashes.
 		assert.Regexp(t,
-			`^cuda:1    Ref                       error: gpu hashed the tree to [0-9a-f]{64}, `+
-				`its siblings give [0-9a-f]{64}$`, lines[1])
+			`^cuda:1    Ref                       error: gpu hashed node 0 at height 11 to `+
+				`[0-9a-f]{80}, cpu to [0-9a-f]{80}$`, lines[1])
 		assert.Equal(t, "opencl:0  Reference CL    8192 MiB  ok", lines[2])
 		assert.Equal(t, "no metal gpu: no metal here", lines[3])
 
@@ -219,24 +221,39 @@ func TestDevicesSelftest(t *testing.T) {
 	})
 }
 
-func TestSelftestTree(t *testing.T) {
+func TestSelftestKey(t *testing.T) {
 	log, _ := logrustest.NewNullLogger()
 
 	test, err := newSelftest(t.Context())
 	require.NoError(t, err)
 
 	assert.NotEqual(t, [32]byte{}, test.seed)
-	assert.NotEqual(t, [32]byte{}, test.root)
+	assert.NotEqual(t, vrf.Value{}, test.key.Root)
+	assert.Len(t, test.key.Cache, vrf.CacheSize(selftestSlots))
+	assert.NotEqual(t, xmss.Key{}.PublicKey, test.xmss.PublicKey)
 
-	// The reference worker hashes the same tree to the same root for every subtree
-	// height a backend defaults to (reference, cuda, opencl, metal).
-	for _, height := range []int{4, 6, 8, 10} {
+	// The leanXMSS key has nodes a device hashes and one the range cuts.
+	_, whole := xmss.WholeNodes(selftestLeaves)
+	_, all := xmss.CacheNodes(selftestLeaves)
+	assert.Equal(t, 3, whole)
+	assert.Equal(t, 4, all)
+
+	// The cached layer of the key is above the subtrees every backend defaults to, so
+	// that a selftest runs the subtree and the reduce kernel, and its last node is one
+	// the CPU hashes.
+	assert.Equal(t, gpu.MinSubtreeHeight+1, vrf.LayerHeight(selftestSlots))
+
+	// The reference worker hashes the same key for the subtree height the backends
+	// default to, and for one as high as the layer.
+	for _, height := range []int{gpu.MinSubtreeHeight, gpu.MinSubtreeHeight + 1} {
 		counts := &deviceCounts{}
 		device := newCountingDevice(counts, gpu.Info{Backend: gpu.BackendCUDA, Name: "reference"})
 		device.defaultHeight = height
 
 		require.NoError(t, test.run(t.Context(), log, device), "height %d", height)
 		assert.EqualValues(t, 1, counts.opened.Load())
+		assert.EqualValues(t, 1, counts.trees.Load(), "the device hashed the key")
+		assert.EqualValues(t, 1, counts.xmssJobs.Load(), "the device hashed the leanXMSS key")
 		counts.requireAllClosedOnce(t)
 	}
 
@@ -259,12 +276,13 @@ func TestDevicesFlags(t *testing.T) {
 	cmd := findCommand(t, "devices")
 
 	assert.Equal(t, "devices", cmd.Use)
-	assert.Equal(t, "List the GPUs pq-keys can hash VRF trees on, by the names its --gpu flag "+
+	assert.Equal(t, "List the GPUs pq-keys can hash keys on, by the names its --gpu flag "+
 		"takes, and the GPU backends that cannot be used.", cmd.Short)
 	assert.Equal(t, map[string]flagSpec{
 		"selftest": {
 			"false",
-			"Open every GPU and hash a small VRF tree on it, which is checked against the cpu.",
+			"Open every GPU and hash a small VRF key and a small leanXMSS key on it, which are " +
+				"checked against the cpu.",
 		},
 	}, localFlags(cmd))
 }

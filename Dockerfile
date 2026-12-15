@@ -12,8 +12,12 @@ RUN make build ${release:+VERSION=$release}
 FROM debian:stable-slim
 WORKDIR /app
 ENV PATH="$PATH:/app"
-# No CUDA or OpenCL packages: with `docker run --gpus all` the NVIDIA container toolkit
-# mounts libcuda.so.1 and its OpenCL ICD into the container.
+# No CUDA packages: with `docker run --gpus all` the NVIDIA container toolkit mounts
+# libcuda.so.1 and the OpenCL driver of the GPU into the container. It does not mount the
+# OpenCL loader (libOpenCL.so.1) that finds this driver, so the image brings its own.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ocl-icd-libopencl1 \
+ && rm -rf /var/lib/apt/lists/*
 ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
 COPY --from=build-env /src/bin/eth2-val-tools /app/
 ENTRYPOINT ["./eth2-val-tools"]

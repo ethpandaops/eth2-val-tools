@@ -21,6 +21,7 @@ import (
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu"
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu/gputest"
 	"github.com/ethpandaops/eth2-val-tools/internal/mnemonic"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/erc8517"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/keygen"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/vrf"
@@ -28,10 +29,20 @@ import (
 )
 
 const (
-	// testVRFDepth is the --vrf-depth of the pq-keys tests: a tree of 256 leaves.
-	testVRFDepth = 8
+	// testXMSSLeaves is the --xmss-leaves of the pq-keys tests: keys built in no time.
+	testXMSSLeaves = "0:15"
+	// testVRFSlots is the --vrf-slots of the pq-keys tests: the smallest range whose
+	// cached layer is as high as the subtrees of a GPU, so that a GPU hashes 256 of
+	// its nodes and the CPU the last one.
+	testVRFSlots = "0:262144"
 	// testChainID is the --chain-id of the pq-keys tests.
 	testChainID = 560048
+)
+
+// The ranges of testXMSSLeaves and testVRFSlots.
+var (
+	testLeaves = pq.Range{First: 0, Last: 15}
+	testSlots  = pq.Range{First: 0, Last: 1 << 18}
 )
 
 // deviceCounts counts what the commands do with the devices that share it.
@@ -41,8 +52,10 @@ type deviceCounts struct {
 	closed atomic.Int64
 	// closedAgain is the number of Close calls on a worker that was closed before.
 	closedAgain atomic.Int64
-	// trees is the number of trees hashed.
+	// trees is the number of VRF jobs hashed: one per VRF key.
 	trees atomic.Int64
+	// xmssJobs is the number of leanXMSS jobs hashed.
+	xmssJobs atomic.Int64
 
 	mu      sync.Mutex
 	heights []int
@@ -76,10 +89,10 @@ type countingDevice struct {
 	defaultHeight int
 	// openErr, if set, is why the device does not open.
 	openErr error
-	// beforeTree, if set, is called before every tree is hashed.
+	// beforeTree, if set, is called before every job is hashed.
 	beforeTree func()
-	// corruptRoot makes the workers return a wrong tree root, as a faulty GPU would.
-	corruptRoot bool
+	// corruptNode makes the workers return a wrong first node, as a faulty GPU would.
+	corruptNode bool
 }
 
 var _ gpu.Device = (*countingDevice)(nil)
@@ -127,6 +140,10 @@ func (w *countingWorker) HashTree(ctx context.Context, job gpu.TreeJob) (*gpu.Tr
 		w.device.beforeTree()
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	result, err := w.Worker.HashTree(ctx, job)
 	if err != nil {
 		return nil, err
@@ -134,8 +151,23 @@ func (w *countingWorker) HashTree(ctx context.Context, job gpu.TreeJob) (*gpu.Tr
 
 	w.device.counts.trees.Add(1)
 
-	if w.device.corruptRoot {
-		result.Root[0] ^= 1
+	if w.device.corruptNode {
+		result.Nodes[0][0] ^= 1
+	}
+
+	return result, nil
+}
+
+func (w *countingWorker) HashXMSS(ctx context.Context, job gpu.XMSSJob) (*gpu.XMSSResult, error) {
+	result, err := w.Worker.HashXMSS(ctx, job)
+	if err != nil {
+		return nil, err
+	}
+
+	w.device.counts.xmssJobs.Add(1)
+
+	if w.device.corruptNode {
+		result.Nodes[0][0] ^= 1
 	}
 
 	return result, nil
@@ -186,11 +218,12 @@ func splitLines(text string) []string {
 	return strings.Split(strings.TrimSuffix(text, "\n"), "\n")
 }
 
-// pqKeysArgs are the arguments of a pq-keys run that writes small VRF trees to out.
+// pqKeysArgs are the arguments of a pq-keys run that writes keys over small ranges to
+// out.
 func pqKeysArgs(out string, extra ...string) []string {
 	return append([]string{
 		"pq-keys", "--mnemonic", testMnemonic, "--chain-id", strconv.Itoa(testChainID),
-		"--vrf-depth", strconv.Itoa(testVRFDepth), "--out-loc", out,
+		"--xmss-leaves", testXMSSLeaves, "--vrf-slots", testVRFSlots, "--out-loc", out,
 	}, extra...)
 }
 
@@ -266,11 +299,11 @@ func TestPQKeysCommand(t *testing.T) {
 	requireLeanXMSS(t)
 
 	const (
-		gpuHashing = `msg="hashing VRF trees on the gpu (cuda:0 (reference a), cuda:1 (reference b))"`
-		cpuHashing = `msg="hashing VRF trees on the cpu: no gpu in use, expect minutes per validator"`
+		gpuHashing = `msg="hashing VRF keys on the gpu (cuda:0 (reference a), cuda:1 (reference b))"`
+		cpuHashing = `msg="hashing VRF keys on the cpu: no gpu in use"`
 	)
 
-	stateSize := vrf.StateRecordSize(testVRFDepth)
+	stateSize := 40 + vrf.CacheSize(testSlots)
 
 	// Two accounts on the two GPUs --gpu auto selects: every other run is compared
 	// with the files of this one.
@@ -279,7 +312,7 @@ func TestPQKeysCommand(t *testing.T) {
 	gpuBase := pqKeysBase(t, gpuOut, erc8517.RoleValidator)
 
 	res := runWithProviders(t.Context(), f.providers, pqKeysArgs(gpuOut,
-		"--source-max", "2", "--keystores=false", "--gpu-subtree-height", "5")...)
+		"--source-max", "2", "--keystores=false", "--gpu-subtree-height", "10")...)
 	require.Equal(t, 0, res.code, res.stderr)
 
 	gpuKeys := requireFile(t, gpuBase+".bin")
@@ -289,30 +322,46 @@ func TestPQKeysCommand(t *testing.T) {
 		assert.Equal(t, gpuBase+".bin\n", res.stdout)
 		assert.Equal(t, 1, res.registries)
 
-		assert.True(t, strings.HasPrefix(res.stderr, pqKeysWarning), res.stderr)
+		assert.NotContains(t, res.stderr, "WARNING", "no key is over a full range")
 		assert.Contains(t, res.stderr, gpuHashing)
 		assert.Contains(t, res.stderr, `msg="no metal gpu: no metal driver"`)
 		assert.Contains(t, res.stderr, "command=pq-keys")
 		assert.NotContains(t, res.stderr, "abandon", "the mnemonic is not logged")
 
 		assert.EqualValues(t, 2, f.cudaCounts.opened.Load())
-		assert.EqualValues(t, 2, f.cudaCounts.trees.Load(), "one tree per account")
-		assert.Equal(t, []int{5, 5}, f.cudaCounts.openedHeights())
+		assert.EqualValues(t, 2, f.cudaCounts.trees.Load(), "one job per account")
+		assert.Zero(t, f.cudaCounts.xmssJobs.Load(), "a key over 16 leaves has no node for a gpu")
+		assert.NotContains(t, res.stderr, "hashing leanXMSS keys")
+		assert.Equal(t, []int{10, 10}, f.cudaCounts.openedHeights())
 		f.cudaCounts.requireAllClosedOnce(t)
 		assert.Empty(t, f.openclCounts.openedHeights(), "auto uses the first backend only")
 
 		require.Len(t, gpuKeys, 2*keygen.KeyRecordSize)
 		require.Len(t, gpuStates, 2*stateSize)
-		assert.Len(t, requireFile(t, gpuBase+".xmss"), 2*xmss.CacheSize)
+		assert.Len(t, requireFile(t, gpuBase+".xmss"), 2*xmss.CacheSize(testLeaves))
+		assert.Equal(t, `{"leanvm":"0.24","xmss_leaves":"0:15","vrf_slots":"0:262144"}`+"\n",
+			string(requireFile(t, gpuBase+".json")))
 		assert.NoDirExists(t, filepath.Join(gpuOut, "keys"))
 
 		for account := range 2 {
 			record := gpuKeys[account*keygen.KeyRecordSize:][:keygen.KeyRecordSize]
 
-			assert.NotEqual(t, make([]byte, 32), record[:32], "public key of account %d", account)
-			assert.Equal(t, gpuStates[account*stateSize:][:32], record[32:],
+			assert.NotEqual(t, make([]byte, 40), record[:40], "public key of account %d", account)
+			assert.Equal(t, gpuStates[account*stateSize:][:40], record[40:],
 				"VRF root of account %d", account)
 		}
+
+		// The keys the GPUs hashed are the keys of the VRF seeds of the accounts.
+		seed, err := mnemonic.Seed(testMnemonic, "")
+		require.NoError(t, err)
+
+		seeds, err := erc8517.Derive(seed, testChainID, erc8517.RoleValidator, 1)
+		require.NoError(t, err)
+
+		want, err := vrf.ComputeKey(t.Context(), *seeds.VRF, testSlots)
+		require.NoError(t, err)
+		assert.Equal(t, want.Root[:], gpuStates[stateSize:][:40])
+		assert.Equal(t, want.Cache, gpuStates[stateSize+40:])
 	})
 
 	cpuRuns := []struct {
@@ -341,7 +390,7 @@ func TestPQKeysCommand(t *testing.T) {
 			require.Equal(t, 0, res.code, res.stderr)
 
 			assert.Equal(t, base+".bin\n", res.stdout)
-			assert.True(t, strings.HasPrefix(res.stderr, pqKeysWarning), res.stderr)
+			assert.NotContains(t, res.stderr, "WARNING")
 			assert.Contains(t, res.stderr, cpuHashing)
 			assert.NotContains(t, res.stderr, "on the gpu")
 
@@ -359,8 +408,93 @@ func TestPQKeysCommand(t *testing.T) {
 	}
 }
 
+// TestPQKeysCommandXMSSOnGPU generates leanXMSS keys over a range that has whole nodes
+// of the cache, which GPUs hash, and compares the files with those of leanVM.
+func TestPQKeysCommandXMSSOnGPU(t *testing.T) {
+	requireLeanXMSS(t)
+
+	const (
+		// Two whole nodes between two nodes the range cuts.
+		leaves     = "1000:3100"
+		gpuHashing = `msg="hashing leanXMSS keys on the gpu (cuda:0 (reference a), cuda:1 (reference b))"`
+		cpuHashing = `msg="hashing leanXMSS keys on the cpu: no gpu in use"`
+	)
+
+	f := newPQKeysFixture()
+	gpuOut := filepath.Join(t.TempDir(), "out")
+	gpuBase := pqKeysBase(t, gpuOut, erc8517.RoleBuilder)
+
+	// Builders have no VRF key: the GPUs are opened for the leanXMSS keys alone.
+	res := runWithProviders(t.Context(), f.providers, pqKeysArgs(gpuOut,
+		"--role", "builder", "--source-max", "3", "--xmss-leaves", leaves)...)
+	require.Equal(t, 0, res.code, res.stderr)
+
+	assert.Equal(t, gpuBase+".bin\n", res.stdout)
+	assert.Equal(t, 1, res.registries)
+	assert.Contains(t, res.stderr, gpuHashing)
+	assert.NotContains(t, res.stderr, "hashing VRF keys")
+	assert.NotContains(t, res.stderr, "WARNING")
+
+	assert.EqualValues(t, 2, f.cudaCounts.opened.Load())
+	assert.EqualValues(t, 3, f.cudaCounts.xmssJobs.Load(), "one job per account")
+	assert.Zero(t, f.cudaCounts.trees.Load())
+	f.cudaCounts.requireAllClosedOnce(t)
+
+	gpuKeys := requireFile(t, gpuBase+".bin")
+	require.Len(t, gpuKeys, 3*keygen.KeyRecordSize)
+	assert.Equal(t, `{"leanvm":"0.24","xmss_leaves":"1000:3100"}`+"\n", string(requireFile(t, gpuBase+".json")))
+
+	keystores, err := filepath.Glob(filepath.Join(gpuOut, "keys", "*", "voting-keystore.json"))
+	require.NoError(t, err)
+	assert.Len(t, keystores, 3)
+
+	t.Run("the files of leanVM", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "out")
+		base := pqKeysBase(t, out, erc8517.RoleBuilder)
+
+		res := runWithProviders(t.Context(), noGPUProviders(), pqKeysArgs(out,
+			"--role", "builder", "--source-max", "3", "--xmss-leaves", leaves)...)
+		require.Equal(t, 0, res.code, res.stderr)
+
+		assert.Contains(t, res.stderr, cpuHashing)
+		assert.Equal(t, gpuKeys, requireFile(t, base+".bin"))
+		assert.Equal(t, requireFile(t, gpuBase+".xmss"), requireFile(t, base+".xmss"))
+	})
+
+	t.Run("validators hash both keys on the gpus", func(t *testing.T) {
+		f := newPQKeysFixture()
+		out := filepath.Join(t.TempDir(), "out")
+
+		res := runWithProviders(t.Context(), f.providers, pqKeysArgs(out,
+			"--source-max", "2", "--xmss-leaves", leaves, "--keystores=false")...)
+		require.Equal(t, 0, res.code, res.stderr)
+
+		assert.Contains(t, res.stderr, gpuHashing)
+		assert.Contains(t, res.stderr, "hashing VRF keys on the gpu")
+		assert.EqualValues(t, 2, f.cudaCounts.opened.Load(), "one worker per gpu hashes both")
+		assert.EqualValues(t, 2, f.cudaCounts.xmssJobs.Load())
+		assert.EqualValues(t, 2, f.cudaCounts.trees.Load())
+		f.cudaCounts.requireAllClosedOnce(t)
+	})
+
+	t.Run("a gpu that hashes wrong", func(t *testing.T) {
+		f := newPQKeysFixture()
+		f.cuda[0].corruptNode = true
+
+		res := runWithProviders(t.Context(), f.providers, pqKeysArgs(t.TempDir(),
+			"--role", "builder", "--source-max", "1", "--xmss-leaves", leaves, "--gpu", "cuda:0")...)
+
+		assert.Equal(t, 1, res.code)
+		assert.Empty(t, res.stdout)
+		assert.Contains(t, res.stderr, "\nfailed to generate post-quantum keys: "+
+			"failed to build the leanXMSS key of account 0 on cuda:0 (reference a): "+
+			"gpu hashed node 1 of level 10 to ")
+		f.cudaCounts.requireAllClosedOnce(t)
+	})
+}
+
 // TestPQKeysCommandWithoutVRF checks that no GPU is looked for, and no warning
-// printed, when no VRF tree is hashed: --gpu cuda fails on this machine otherwise.
+// printed, when no VRF key is hashed and the leanXMSS keys have no node for a GPU: --gpu cuda fails on this machine otherwise.
 func TestPQKeysCommandWithoutVRF(t *testing.T) {
 	requireLeanXMSS(t)
 
@@ -394,16 +528,17 @@ func TestPQKeysCommandWithoutVRF(t *testing.T) {
 			assert.Equal(t, base+".bin\n", res.stdout)
 			assert.Zero(t, res.registries, "no gpu was looked for")
 			assert.NotContains(t, res.stderr, "WARNING")
-			assert.NotContains(t, res.stderr, "hashing VRF trees")
+			assert.NotContains(t, res.stderr, "hashing VRF keys")
 
 			keys := requireFile(t, base+".bin")
 			require.Len(t, keys, keygen.KeyRecordSize)
-			assert.NotEqual(t, make([]byte, 32), keys[:32])
-			assert.Equal(t, make([]byte, 32), keys[32:], "no VRF root")
+			assert.NotEqual(t, make([]byte, 40), keys[:40])
+			assert.Equal(t, make([]byte, 40), keys[40:], "no VRF root")
 			assert.NoFileExists(t, base+".vrf")
+			assert.Equal(t, `{"leanvm":"0.24","xmss_leaves":"0:15"}`+"\n", string(requireFile(t, base+".json")))
 
 			if c.caches > 0 {
-				assert.Len(t, requireFile(t, base+".xmss"), c.caches*xmss.CacheSize)
+				assert.Len(t, requireFile(t, base+".xmss"), c.caches*xmss.CacheSize(testLeaves))
 			} else {
 				assert.NoFileExists(t, base+".xmss")
 			}
@@ -431,8 +566,7 @@ func TestPQKeysCommandGPUErrors(t *testing.T) {
 
 		assert.Equal(t, 1, res.code)
 		assert.Empty(t, res.stdout)
-		assert.Equal(t,
-			pqKeysWarning+"failed to open the gpu: no cuda gpu: no cuda driver\n", res.stderr)
+		assert.Equal(t, "failed to open the gpu: no cuda gpu: no cuda driver\n", res.stderr)
 		assert.NoDirExists(t, out)
 	})
 
@@ -441,7 +575,7 @@ func TestPQKeysCommandGPUErrors(t *testing.T) {
 			pqKeysArgs(t.TempDir(), "--source-max", "1", "--gpu", "vulkan")...)
 
 		assert.Equal(t, 1, res.code)
-		assert.Equal(t, pqKeysWarning+"failed to open the gpu: unknown gpu \"vulkan\"\n", res.stderr)
+		assert.Equal(t, "failed to open the gpu: unknown gpu \"vulkan\"\n", res.stderr)
 	})
 
 	t.Run("a device that does not open", func(t *testing.T) {
@@ -455,8 +589,7 @@ func TestPQKeysCommandGPUErrors(t *testing.T) {
 
 		assert.Equal(t, 1, res.code)
 		assert.Empty(t, res.stdout)
-		assert.Equal(t,
-			pqKeysWarning+"failed to open the gpu: cuda:1: out of memory\n", res.stderr)
+		assert.Equal(t, "failed to open the gpu: cuda:1: out of memory\n", res.stderr)
 		assert.NoDirExists(t, out)
 
 		assert.EqualValues(t, 1, f.cudaCounts.opened.Load(), "cuda:0 was open")
@@ -465,7 +598,7 @@ func TestPQKeysCommandGPUErrors(t *testing.T) {
 
 	t.Run("a gpu that hashes wrong", func(t *testing.T) {
 		f := newPQKeysFixture()
-		f.cuda[0].corruptRoot = true
+		f.cuda[0].corruptNode = true
 
 		res := runWithProviders(t.Context(), f.providers, pqKeysArgs(t.TempDir(),
 			"--source-max", "1", "--gpu", "cuda:0", "--keystores=false", "--xmss-cache=false")...)
@@ -473,7 +606,7 @@ func TestPQKeysCommandGPUErrors(t *testing.T) {
 		assert.Equal(t, 1, res.code)
 		assert.Empty(t, res.stdout)
 		assert.Contains(t, res.stderr, "\nfailed to generate post-quantum keys: ")
-		assert.Contains(t, res.stderr, "gpu hashed the tree to ")
+		assert.Contains(t, res.stderr, "gpu hashed node 0 at height 10 to ")
 
 		assert.EqualValues(t, 1, f.cudaCounts.opened.Load())
 		f.cudaCounts.requireAllClosedOnce(t)
@@ -505,7 +638,7 @@ func TestPQKeysCommandCancelled(t *testing.T) {
 
 		f.cuda[1].beforeTree = cancel
 
-		// One GPU only, so that it is the one that gets the tree.
+		// One GPU only, so that it is the one that gets the key.
 		res := runWithProviders(ctx, f.providers, pqKeysArgs(t.TempDir(),
 			"--source-max", "1", "--gpu", "cuda:1", "--keystores=false", "--xmss-cache=false")...)
 
@@ -513,8 +646,31 @@ func TestPQKeysCommandCancelled(t *testing.T) {
 		assert.Empty(t, res.stdout)
 		assert.True(t, strings.HasSuffix(res.stderr, "\ncontext canceled\n"), res.stderr)
 		assert.NotContains(t, res.stderr, "failed to generate")
+		assert.NotContains(t, res.stderr, "WARNING")
 
 		assert.EqualValues(t, 1, f.cudaCounts.opened.Load())
+		f.cudaCounts.requireAllClosedOnce(t)
+	})
+
+	// Keys over a full range are announced with the warning. The run is stopped when
+	// the GPU gets the first key, which no test can wait for.
+	t.Run("while hashing a key over all slots", func(t *testing.T) {
+		f := newPQKeysFixture()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		f.cuda[1].beforeTree = cancel
+
+		res := runWithProviders(ctx, f.providers, pqKeysArgs(t.TempDir(),
+			"--source-max", "1", "--gpu", "cuda:1", "--keystores=false", "--xmss-cache=false",
+			"--vrf-slots", "full")...)
+
+		assert.Equal(t, 1, res.code)
+		assert.Empty(t, res.stdout)
+		assert.True(t, strings.HasPrefix(res.stderr, pqKeysWarning), res.stderr)
+		assert.True(t, strings.HasSuffix(res.stderr, "\ncontext canceled\n"), res.stderr)
+
 		f.cudaCounts.requireAllClosedOnce(t)
 	})
 }
@@ -549,6 +705,7 @@ func TestPQKeysCommandErrors(t *testing.T) {
 	valid := func(extra ...string) []string {
 		return append([]string{
 			"--mnemonic", testMnemonic, "--chain-id", "1", "--source-max", "1",
+			"--xmss-leaves", testXMSSLeaves, "--vrf-slots", "0:255",
 		}, extra...)
 	}
 
@@ -562,8 +719,47 @@ func TestPQKeysCommandErrors(t *testing.T) {
 	}{
 		{
 			name:   "no chain ID",
-			args:   []string{"--mnemonic", testMnemonic, "--source-max", "1"},
+			args:   []string{"--mnemonic", testMnemonic, "--source-max", "1", "--xmss-leaves", "0:15"},
 			stderr: `required flag(s) "chain-id" not set`,
+		},
+		{
+			name:   "no leaves",
+			args:   []string{"--mnemonic", testMnemonic, "--chain-id", "1", "--source-max", "1"},
+			stderr: `required flag(s) "xmss-leaves" not set`,
+		},
+		{
+			name: "no slots for validators",
+			args: []string{
+				"--mnemonic", testMnemonic, "--chain-id", "1", "--source-max", "1",
+				"--xmss-leaves", "0:15",
+			},
+			stderr: "--vrf-slots is not set: validators have a VRF key, give its slots or " +
+				"pass --vrf=false",
+		},
+		{
+			name:   "leaves that are no range",
+			args:   valid("--xmss-leaves", "16"),
+			stderr: `bad --xmss-leaves: bad range "16": want first:last or full`,
+		},
+		{
+			name:   "empty leaves",
+			args:   valid("--xmss-leaves", ""),
+			stderr: `bad --xmss-leaves: bad range "": want first:last or full`,
+		},
+		{
+			name:   "reversed leaves",
+			args:   valid("--xmss-leaves", "16:15"),
+			stderr: "bad --xmss-leaves: bad range 16:15: the last index is before the first",
+		},
+		{
+			name:   "slots past the tree",
+			args:   valid("--vrf-slots", "0:4294967296"),
+			stderr: `bad --vrf-slots: bad range "0:4294967296": the last index is not a number below 2^32`,
+		},
+		{
+			name:   "reversed slots",
+			args:   valid("--vrf-slots", "2:1"),
+			stderr: "bad --vrf-slots: bad range 2:1: the last index is before the first",
 		},
 		{
 			name:   "unknown role",
@@ -588,40 +784,39 @@ func TestPQKeysCommandErrors(t *testing.T) {
 		{
 			name:   "negative subtree height",
 			args:   valid("--gpu-subtree-height", "-1"),
-			stderr: "invalid gpu subtree height -1: must be between 1 and 16",
+			stderr: "invalid gpu subtree height -1: must be between 10 and 16",
 		},
 		{
 			name:   "subtree height above the kernel limit",
 			args:   valid("--gpu-subtree-height", "17"),
-			stderr: "invalid gpu subtree height 17: must be between 1 and 16",
+			stderr: "invalid gpu subtree height 17: must be between 10 and 16",
+		},
+		{
+			name:   "subtree height below a secret batch",
+			args:   valid("--gpu-subtree-height", "9"),
+			stderr: "invalid gpu subtree height 9: must be between 10 and 16",
 		},
 		{
 			name:   "no mnemonic",
-			args:   []string{"--chain-id", "1", "--source-max", "1"},
+			args:   valid("--mnemonic", ""),
 			stderr: "bad mnemonic: mnemonic is not valid",
 		},
 		{
 			name:   "invalid mnemonic",
-			args:   []string{"--mnemonic", "abandon abandon", "--chain-id", "1", "--source-max", "1"},
+			args:   valid("--mnemonic", "abandon abandon"),
 			stderr: "bad mnemonic: mnemonic is not valid",
 		},
 		{
 			name:      "empty range",
-			args:      []string{"--mnemonic", testMnemonic, "--chain-id", "1"},
+			args:      valid("--source-max", "0"),
 			needsXMSS: true,
 			stderr:    "empty account range [0, 0)",
 		},
 		{
 			name:      "chain ID 0",
-			args:      []string{"--mnemonic", testMnemonic, "--chain-id", "0", "--source-max", "1"},
+			args:      valid("--chain-id", "0"),
 			needsXMSS: true,
 			stderr:    "chain ID 0 out of range [1, 2147483648)",
-		},
-		{
-			name:      "tree deeper than a VRF tree",
-			args:      valid("--vrf-depth", "32"),
-			needsXMSS: true,
-			stderr:    "invalid VRF tree depth 32: must be between 1 and 31",
 		},
 	}
 	for _, c := range cases {
@@ -646,7 +841,7 @@ func TestPQKeysCommandErrors(t *testing.T) {
 	}
 }
 
-func TestOpenHashers(t *testing.T) {
+func TestOpenWorkers(t *testing.T) {
 	errNoMemory := errors.New("out of memory")
 
 	cases := []struct {
@@ -669,7 +864,7 @@ func TestOpenHashers(t *testing.T) {
 			names: []string{"cuda:0 (reference a)", "cuda:1 (reference b)"},
 		},
 		{
-			name: "all", selector: " ALL ", opened: 3, height: 3,
+			name: "all", selector: " ALL ", opened: 3, height: 12,
 			names: []string{
 				"cuda:0 (reference a)", "cuda:1 (reference b)", "opencl:0 (reference c)",
 			},
@@ -736,12 +931,12 @@ func TestOpenHashers(t *testing.T) {
 
 			log, hook := logrustest.NewNullLogger()
 
-			hashers, err := openHashers(t.Context(), log, gpu.NewRegistry(log, providers...),
+			workers, err := openWorkers(t.Context(), log, gpu.NewRegistry(log, providers...),
 				c.selector, c.height)
 
 			if c.err != "" {
 				require.EqualError(t, err, c.err)
-				assert.Nil(t, hashers)
+				assert.Nil(t, workers)
 				assert.Equal(t, c.opened, f.cudaCounts.opened.Load())
 				// What was open when the error came is closed again.
 				f.cudaCounts.requireAllClosedOnce(t)
@@ -751,17 +946,20 @@ func TestOpenHashers(t *testing.T) {
 
 			require.NoError(t, err)
 
-			names := make([]string, 0, len(hashers))
+			names := make([]string, 0, len(workers))
 
-			for _, hasher := range hashers {
-				names = append(names, hasher.Name())
-				assert.False(t, hasher.UsesCPU())
+			for _, worker := range workers {
+				names = append(names, workerName(worker))
+
+				// The hasher and the builder of a GPU name it the same way.
+				assert.Equal(t, workerName(worker), vrf.NewDeviceHasher(worker).Name())
+				assert.Equal(t, workerName(worker), xmss.NewDeviceBuilder(worker).Name())
 			}
 
 			// In the order of the selector, which is the order of the log line.
 			assert.Equal(t, strings.Join(c.names, ", "), strings.Join(names, ", "))
-			assert.Equal(t, strings.Join(c.names, ", "), hasherNames(hashers))
-			assert.Len(t, hashers, len(c.names))
+			assert.Equal(t, strings.Join(c.names, ", "), workerNames(workers))
+			assert.Len(t, workers, len(c.names))
 
 			warnings := warningEntries(hook)
 			require.Len(t, warnings, len(c.warnings))
@@ -776,28 +974,28 @@ func TestOpenHashers(t *testing.T) {
 				assert.Equal(t, c.height, height)
 			}
 
-			// The hashers are open until the caller closes them.
+			// The workers are open until the caller closes them.
 			assert.Equal(t, c.opened, f.cudaCounts.opened.Load())
 			assert.Zero(t, f.cudaCounts.closed.Load())
 
-			if len(hashers) > 0 {
+			if len(workers) > 0 {
 				seed := [32]byte{1}
 
-				want, err := vrf.ComputeState(t.Context(), seed, testVRFDepth)
+				want, err := vrf.ComputeKey(t.Context(), seed, testSlots)
 				require.NoError(t, err)
 
-				got, err := hashers[0].TreeState(t.Context(), seed, testVRFDepth)
+				got, err := vrf.NewDeviceHasher(workers[0]).Key(t.Context(), seed, testSlots)
 				require.NoError(t, err)
 				assert.Equal(t, want, got)
 			}
 
-			closeHashers(log, hashers)
+			closeWorkers(log, workers)
 			f.cudaCounts.requireAllClosedOnce(t)
 		})
 	}
 }
 
-func TestOpenHashersCancelled(t *testing.T) {
+func TestOpenWorkersCancelled(t *testing.T) {
 	log, hook := logrustest.NewNullLogger()
 
 	t.Run("before the devices are listed", func(t *testing.T) {
@@ -805,7 +1003,7 @@ func TestOpenHashersCancelled(t *testing.T) {
 		registry := gpu.NewRegistry(log, f.providers...)
 
 		// The registry reports a backend it cannot list in a stopped run as not usable.
-		_, err := openHashers(cancelledContext(t), log, registry, "cuda", 0)
+		_, err := openWorkers(cancelledContext(t), log, registry, "cuda", 0)
 		require.ErrorIs(t, err, context.Canceled)
 
 		assert.Empty(t, f.cudaCounts.openedHeights())
@@ -828,10 +1026,10 @@ func TestOpenHashersCancelled(t *testing.T) {
 			defer cancel()
 
 			// cuda:0 opens; the stop arrives before cuda:1 is opened.
-			hashers, err := openHashers(ctx, log, &cancellingRegistry{Registry: registry, cancel: cancel},
+			workers, err := openWorkers(ctx, log, &cancellingRegistry{Registry: registry, cancel: cancel},
 				selector, 0)
 			require.ErrorIs(t, err, context.Canceled)
-			assert.Nil(t, hashers)
+			assert.Nil(t, workers)
 			assert.Empty(t, warningEntries(hook), "nothing is skipped")
 			f.cudaCounts.requireAllClosedOnce(t)
 		})
@@ -906,16 +1104,14 @@ func TestLenientSelector(t *testing.T) {
 	}
 }
 
-// TestPQKeysFlags compares the flags, their defaults and their help texts with the old
-// tool (pq/keys.go at b02566f). Different are the help of --gpu, which takes more
-// values now, and the hidden --vrf-depth, which is new.
+// TestPQKeysFlags pins the flags, their defaults and their help texts.
 func TestPQKeysFlags(t *testing.T) {
 	cmd := findCommand(t, "pq-keys")
 
 	assert.Equal(t, "pq-keys", cmd.Use)
 	assert.Equal(t, "Generate the post-quantum keys of a range of accounts: ERC-8519 keystores, "+
-		"leanXMSS public keys, VRF roots and VRF tree states. SLOW: every validator's VRF tree "+
-		"takes minutes.", cmd.Short)
+		"leanXMSS public keys and tree caches, VRF roots and VRF caches, over a range of "+
+		"leanXMSS leaves and a range of VRF slots.", cmd.Short)
 
 	assert.Equal(t, map[string]flagSpec{
 		"mnemonic":   {"", "Mnemonic to derive the post-quantum seeds from."},
@@ -926,7 +1122,7 @@ func TestPQKeysFlags(t *testing.T) {
 				"for mainnet.",
 		},
 		"role": {
-			"validator", "Role of the accounts: validator or builder. Builders have no VRF tree.",
+			"validator", "Role of the accounts: validator or builder. Builders have no VRF key.",
 		},
 		"source-min": {"0", "Minimum account index in HD path range (incl.)"},
 		"source-max": {"0", "Maximum account index in HD path range (excl.)"},
@@ -937,14 +1133,28 @@ func TestPQKeysFlags(t *testing.T) {
 		},
 		"vrf": {
 			"true",
-			"Hash the VRF tree of every validator, for its VRF root and its VRF tree state. " +
+			"Hash the VRF key of every validator, for its VRF root and its VRF cache. " +
 				"Disable to only get public keys and keystores.",
+		},
+		"xmss-leaves": {
+			"",
+			"Leaves the leanXMSS keys are built over: first:last, both included, or full. " +
+				"The public key of an account depends on the range: use the range of the " +
+				"network. full is the key of the specification: minutes per account on a " +
+				"fast GPU, more than a day per account without one.",
+		},
+		"vrf-slots": {
+			"",
+			"Slots the VRF keys of validators are built over: first:last, both included, " +
+				"or full. The VRF root of an account depends on the range: use the range of " +
+				"the network. full is the key of the specification and hashes 2^32 slots " +
+				"per account.",
 		},
 		"keystores": {"true", "Write an ERC-8519 keystore and its password for every account."},
 		"xmss-cache": {
 			"true",
-			"Write the leanXMSS tree cache of every account: its top tree and the two bottom " +
-				"trees it signs in first, which a validator client loads instead of building them.",
+			"Write the leanXMSS tree cache of every account, which a validator client loads " +
+				"instead of building the key.",
 		},
 		"max-parallel": {
 			strconv.Itoa(runtime.NumCPU()),
@@ -952,36 +1162,34 @@ func TestPQKeysFlags(t *testing.T) {
 		},
 		"gpu": {
 			"auto",
-			"GPUs to hash the VRF trees on: auto (all GPUs of the first of metal, cuda and " +
+			"GPUs to hash the leanXMSS and VRF keys on: auto (all GPUs of the first of metal, cuda and " +
 				"opencl this machine has, else the cpu), off, all, metal, cuda, opencl, or " +
 				"devices like cuda:0,opencl:1 (see the devices command).",
 		},
 		"gpu-subtree-height": {
 			"0",
 			"Height of the subtrees each GPU thread hashes on its own, to tune the GPU " +
-				"throughput. 0 is the default of the GPU kind.",
-		},
-		"vrf-depth": {
-			"0",
-			"Depth of the VRF trees. For tests only: keys of any other depth than the full " +
-				"one are not valid. 0 is the full depth.",
+				"throughput: 10 to 16. 0 is the default of the GPU kind.",
 		},
 	}, localFlags(cmd))
 
-	for _, name := range []string{"gpu-subtree-height", "vrf-depth"} {
-		assert.True(t, cmd.Flags().Lookup(name).Hidden, name)
-	}
+	assert.True(t, cmd.Flags().Lookup("gpu-subtree-height").Hidden)
 
-	for _, name := range []string{"gpu", "vrf", "max-parallel"} {
+	for _, name := range []string{"gpu", "vrf", "max-parallel", "xmss-leaves", "vrf-slots"} {
 		assert.False(t, cmd.Flags().Lookup(name).Hidden, name)
 	}
 
-	// The banner is the one of the old tool, 80 columns wide.
+	// The banner is 80 columns wide.
 	lines := splitLines(pqKeysWarning)
-	require.Len(t, lines, 9)
+	require.Len(t, lines, 10)
 	assert.Empty(t, lines[0])
 	assert.Equal(t, strings.Repeat("!", 80), lines[1])
-	assert.Equal(t, strings.Repeat("!", 80), lines[8])
+	assert.Equal(t, strings.Repeat("!", 80), lines[9])
 	assert.Equal(t,
-		"!!  WARNING: POST-QUANTUM KEY GENERATION TAKES A LONG TIME                    !!", lines[2])
+		"!!  WARNING: KEYS OVER A FULL RANGE TAKE A LONG TIME                          !!", lines[2])
+
+	for _, line := range lines[1:] {
+		assert.Len(t, line, 80, line)
+		assert.True(t, strings.HasPrefix(line, "!!") && strings.HasSuffix(line, "!!"), line)
+	}
 }

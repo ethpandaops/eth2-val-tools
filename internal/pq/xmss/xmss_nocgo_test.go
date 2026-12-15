@@ -7,6 +7,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/ethpandaops/eth2-val-tools/internal/pq"
 )
 
 func TestUnsupported(t *testing.T) {
@@ -21,7 +23,7 @@ func TestUnsupported(t *testing.T) {
 		{
 			name: "PublicKey",
 			call: func() error {
-				pubkey, err := PublicKey(seed)
+				pubkey, err := PublicKey(seed, pq.Range{Last: 15})
 				assert.Zero(t, pubkey)
 
 				return err
@@ -30,7 +32,7 @@ func TestUnsupported(t *testing.T) {
 		{
 			name: "PublicKeyAndCache",
 			call: func() error {
-				pubkey, cache, err := PublicKeyAndCache(seed)
+				pubkey, cache, err := PublicKeyAndCache(seed, pq.Range{Last: 15})
 				assert.Zero(t, pubkey)
 				assert.Nil(t, cache)
 
@@ -40,7 +42,7 @@ func TestUnsupported(t *testing.T) {
 		{
 			name: "VerifyCache",
 			call: func() error {
-				return VerifyCache(seed, [32]byte{}, make([]byte, CacheSize))
+				return VerifyCache(seed, [PublicKeySize]byte{}, make([]byte, CacheSize(pq.Range{Last: 15})))
 			},
 		},
 	}
@@ -50,6 +52,29 @@ func TestUnsupported(t *testing.T) {
 			require.ErrorIs(t, test.call(), ErrUnsupported)
 		})
 	}
+
+	key, err := NewSecretKey(seed, pq.Range{Last: 15})
+	require.ErrorIs(t, err, ErrUnsupported)
+	assert.Nil(t, key)
+
+	key, err = LoadSecretKey(seed, [PublicKeySize]byte{}, nil)
+	require.ErrorIs(t, err, ErrUnsupported)
+	assert.Nil(t, key)
+
+	// The methods of a key no build without cgo can make.
+	var none SecretKey
+
+	assert.Equal(t, pq.Range{}, none.Leaves())
+	none.Close()
+
+	_, err = none.PublicKey()
+	require.ErrorIs(t, err, ErrUnsupported)
+
+	_, err = none.Sign([MessageSize]byte{}, 0)
+	require.ErrorIs(t, err, ErrUnsupported)
+
+	require.ErrorIs(t, Verify([PublicKeySize]byte{}, [MessageSize]byte{}, [SignatureSize]byte{}),
+		ErrUnsupported)
 }
 
 func TestUnsupportedMessage(t *testing.T) {

@@ -15,7 +15,7 @@ import (
 )
 
 // DefaultSubtreeHeight is the subtree height of a worker opened without one.
-const DefaultSubtreeHeight = 6
+const DefaultSubtreeHeight = 10
 
 // errUnsupported is why the backend cannot be used in this build.
 var errUnsupported = errors.New("cuda needs a linux or windows build on amd64 or arm64")

@@ -20,7 +20,9 @@ import (
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu"
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu/gputest"
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu/kernel"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/vrf"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq/xmss"
 )
 
 // envRequire turns "no opencl device" from a skipped test into a failed one. The CI job
@@ -129,12 +131,14 @@ func testSeed(name string) [32]byte {
 	return sha256.Sum256([]byte("eth2-val-tools opencl test seed " + name))
 }
 
-// requireReference hashes one tree on w and compares the result with the reference
-// worker's.
-func requireReference(t *testing.T, w gpu.Worker, seed [32]byte, depth int) {
+// requireReference hashes count nodes of the layer at height, from the node first on, on
+// w and compares the result with the reference worker's.
+func requireReference(
+	t *testing.T, w gpu.Worker, seed [32]byte, height int, first uint64, count int,
+) {
 	t.Helper()
 
-	job := gpu.TreeJob{Prefix: vrf.KernelPrefix(seed), Depth: depth}
+	job := gpu.TreeJob{Prefix: vrf.KernelPrefix(seed), Height: height, First: first, Count: count}
 
 	want, err := gputest.NewReferenceWorker(w.Info(), w.SubtreeHeight()).HashTree(t.Context(), job)
 	require.NoError(t, err)
@@ -284,32 +288,32 @@ func TestOpenClose(t *testing.T) {
 		require.Equal(t, DefaultSubtreeHeight, opened.SubtreeHeight())
 		require.Equal(t, dev.Info(), opened.Info())
 
-		requireReference(t, opened, testSeed("open"), DefaultSubtreeHeight)
-		requireReference(t, opened, testSeed("open"), DefaultSubtreeHeight+3)
+		requireReference(t, opened, testSeed("open"), DefaultSubtreeHeight, 3, 2)
+		requireReference(t, opened, testSeed("open"), DefaultSubtreeHeight+3, 1, 1)
 
 		require.NoError(t, opened.Close())
 		require.NoError(t, opened.Close(), "a second close")
 
 		result, err := opened.HashTree(t.Context(), gpu.TreeJob{
-			Prefix: vrf.KernelPrefix(testSeed("open")), Depth: DefaultSubtreeHeight,
+			Prefix: vrf.KernelPrefix(testSeed("open")), Height: DefaultSubtreeHeight, Count: 1,
 		})
 		require.ErrorIs(t, err, errClosed)
 		require.Nil(t, result)
 
 		// A nil logger falls back to the provider's.
-		opened, err = dev.Open(t.Context(), nil, gpu.Options{SubtreeHeight: 3})
+		opened, err = dev.Open(t.Context(), nil, gpu.Options{SubtreeHeight: 12})
 		require.NoError(t, err)
-		require.Equal(t, 3, opened.SubtreeHeight())
+		require.Equal(t, 12, opened.SubtreeHeight())
 		require.NoError(t, opened.Close())
 	})
 }
 
 func TestOpenRejects(t *testing.T) {
 	forEachDevice(t, func(t *testing.T, dev *device, log logrus.FieldLogger, hook *logtest.Hook) {
-		for _, height := range []int{gpu.MaxSubtreeHeight + 1, -1, 100} {
+		for _, height := range []int{gpu.MaxSubtreeHeight + 1, -1, gpu.MinSubtreeHeight - 1, 100} {
 			opened, err := dev.Open(t.Context(), log, gpu.Options{SubtreeHeight: height})
 			require.EqualError(t, err, fmt.Sprintf(
-				"invalid gpu subtree height %d: must be between 1 and 16", height))
+				"invalid gpu subtree height %d: must be between 10 and 16", height))
 			require.Nil(t, opened)
 		}
 
@@ -331,89 +335,78 @@ func TestOpenRejects(t *testing.T) {
 
 func TestHashTreeRejects(t *testing.T) {
 	forEachDevice(t, func(t *testing.T, dev *device, log logrus.FieldLogger, _ *logtest.Hook) {
-		w := openWorker(t, dev, log, 4)
+		w := openWorker(t, dev, log, 11)
 		prefix := vrf.KernelPrefix(testSeed("rejects"))
 
 		tests := []struct {
-			name  string
-			depth int
-			want  string
+			name string
+			job  gpu.TreeJob
+			want string
 		}{
-			{"depth below the subtree height", 3,
-				"invalid gpu subtree height 4: must be between 1 and 3"},
-			{"depth 0", 0, "invalid tree depth 0"},
-			{"negative depth", -1, "invalid tree depth -1"},
-			{"more levels than the kernels address", 36,
-				"a tree of depth 36 needs a subtree height of at least 5"},
+			{"layer below the subtrees", gpu.TreeJob{Height: 10, Count: 1},
+				"invalid layer height 10: must be between the subtree height 11 and 32"},
+			{"negative height", gpu.TreeJob{Height: -1, Count: 1},
+				"invalid layer height -1: must be between the subtree height 11 and 32"},
+			{"layer above the tree", gpu.TreeJob{Height: 33, Count: 1},
+				"invalid layer height 33: must be between the subtree height 11 and 32"},
+			{"no nodes", gpu.TreeJob{Height: 12},
+				"invalid nodes: 0 from node 0 on, the layer at height 12 has 1048576"},
+			{"nodes past the end of the layer", gpu.TreeJob{Height: 12, First: 1<<20 - 1, Count: 2},
+				"invalid nodes: 2 from node 1048575 on, the layer at height 12 has 1048576"},
 		}
 
 		for _, test := range tests {
 			t.Run(test.name, func(t *testing.T) {
-				result, err := w.HashTree(t.Context(), gpu.TreeJob{Prefix: prefix, Depth: test.depth})
+				test.job.Prefix = prefix
+
+				result, err := w.HashTree(t.Context(), test.job)
 				require.EqualError(t, err, test.want)
 				require.Nil(t, result)
 				require.Zero(t, w.nodes, "no buffer is allocated")
 			})
 		}
 
-		requireReference(t, w, testSeed("rejects"), 6)
+		requireReference(t, w, testSeed("rejects"), 12, 0, 2)
 	})
 }
 
 func TestTreeBufferLimit(t *testing.T) {
 	forEachDevice(t, func(t *testing.T, dev *device, log logrus.FieldLogger, _ *logtest.Hook) {
-		w := openWorker(t, dev, log, 1)
+		w := openWorker(t, dev, log, gpu.MinSubtreeHeight)
 		prefix := vrf.KernelPrefix(testSeed("limit"))
 
-		t.Run("device limit", func(t *testing.T) {
-			// Depth 31 with a subtree height of 1: 2^30 subtrees, 64 GiB of nodes.
-			const needed = 64 << 30
+		// A buffer of 32512 nodes (2^14 subtrees and the 6 levels above them), 1.24
+		// MiB, where 1 MiB is allowed.
+		limit := w.maxAlloc
+		w.maxAlloc = mebibyte
 
-			if dev.maxAlloc == 0 || dev.maxAlloc >= needed {
-				t.Skipf("%s allows %d MiB per allocation", dev.info.Name, dev.maxAlloc/mebibyte)
-			}
+		result, err := w.HashTree(t.Context(),
+			gpu.TreeJob{Prefix: prefix, Height: gpu.MaxSubtreeHeight, Count: 256})
+		require.EqualError(t, err, fmt.Sprintf(
+			"the tree buffer needs 2 MiB, %s allows 1 MiB per allocation: "+
+				"raise the subtree height (--gpu-subtree-height)", dev.info.Name))
+		require.Nil(t, result)
+		require.Zero(t, w.nodes, "no buffer is allocated")
+		require.Zero(t, w.nodesSize)
 
-			result, err := w.HashTree(t.Context(), gpu.TreeJob{Prefix: prefix, Depth: vrf.TreeDepth})
-			require.EqualError(t, err, fmt.Sprintf(
-				"the tree buffer needs 65536 MiB, %s allows %d MiB per allocation: "+
-					"raise the subtree height (--gpu-subtree-height)", dev.info.Name, dev.maxAlloc/mebibyte))
-			require.Nil(t, result)
-			require.Zero(t, w.nodes, "no buffer is allocated")
-			require.Zero(t, w.nodesSize)
-		})
+		// A buffer of exactly the limit is allowed, and one that does not fit leaves
+		// the buffer of the job before in place.
+		w.maxAlloc = 12 * nodeSize
 
-		t.Run("lowered limit", func(t *testing.T) {
-			// The same check against a limit every device is above: a 4 MiB buffer
-			// (depth 17, 2^16 subtrees) where 3 MiB are allowed.
-			limit := w.maxAlloc
-			w.maxAlloc = 3 * mebibyte
+		requireReference(t, w, testSeed("limit"), 11, 0, 4)
 
-			result, err := w.HashTree(t.Context(), gpu.TreeJob{Prefix: prefix, Depth: 17})
-			require.EqualError(t, err, fmt.Sprintf(
-				"the tree buffer needs 4 MiB, %s allows 3 MiB per allocation: "+
-					"raise the subtree height (--gpu-subtree-height)", dev.info.Name))
-			require.Nil(t, result)
-			require.Zero(t, w.nodes, "no buffer is allocated")
+		nodes := w.nodes
+		require.NotZero(t, nodes)
+		require.Equal(t, uint64(12*nodeSize), w.nodesSize)
 
-			// A buffer of exactly the limit is allowed, and one that does not fit
-			// leaves the buffer of the job before in place.
-			w.maxAlloc = 2 * 64 * nodeSize
+		_, err = w.HashTree(t.Context(), gpu.TreeJob{Prefix: prefix, Height: 11, Count: 8})
+		require.ErrorContains(t, err, "raise the subtree height (--gpu-subtree-height)")
+		require.Equal(t, nodes, w.nodes)
 
-			requireReference(t, w, testSeed("limit"), 7)
+		w.maxAlloc = limit
 
-			nodes := w.nodes
-			require.NotZero(t, nodes)
-			require.Equal(t, uint64(2*64*nodeSize), w.nodesSize)
-
-			_, err = w.HashTree(t.Context(), gpu.TreeJob{Prefix: prefix, Depth: 8})
-			require.ErrorContains(t, err, "raise the subtree height (--gpu-subtree-height)")
-			require.Equal(t, nodes, w.nodes)
-
-			w.maxAlloc = limit
-
-			requireReference(t, w, testSeed("limit"), 8)
-			require.Equal(t, uint64(2*128*nodeSize), w.nodesSize)
-		})
+		requireReference(t, w, testSeed("limit"), 11, 0, 8)
+		require.Equal(t, uint64(24*nodeSize), w.nodesSize)
 	})
 }
 
@@ -438,7 +431,7 @@ func cacheEntries(t *testing.T, dir string) []string {
 func TestProgramCache(t *testing.T) {
 	forEachDevice(t, func(t *testing.T, dev *device, log logrus.FieldLogger, hook *logtest.Hook) {
 		// The first open builds from source and stores the binary.
-		first := openWorker(t, dev, log, 4)
+		first := openWorker(t, dev, log, 10)
 
 		require.Equal(t, 1, logged(hook, logBuilt))
 		require.Equal(t, 1, logged(hook, logCacheStored))
@@ -457,7 +450,7 @@ func TestProgramCache(t *testing.T) {
 		// The second open loads it, also on a device listed anew.
 		hook.Reset()
 
-		second := openWorker(t, dev, log, 4)
+		second := openWorker(t, dev, log, 10)
 
 		require.Equal(t, 1, logged(hook, logCacheHit))
 		require.Zero(t, logged(hook, logBuilt))
@@ -466,7 +459,7 @@ func TestProgramCache(t *testing.T) {
 		relisted, err := newProvider(log, dev.cache.dir).Devices(t.Context())
 		require.NoError(t, err)
 
-		third := openWorker(t, relisted[dev.info.Index], log, 5)
+		third := openWorker(t, relisted[dev.info.Index], log, 11)
 
 		require.Equal(t, 2, logged(hook, logCacheHit))
 		require.Zero(t, logged(hook, logBuilt))
@@ -474,7 +467,7 @@ func TestProgramCache(t *testing.T) {
 
 		// The program from the cache computes what the one from source computes.
 		for _, w := range []*worker{first, second, third} {
-			requireReference(t, w, testSeed("cache"), 9)
+			requireReference(t, w, testSeed("cache"), 12, 7, 1)
 		}
 	})
 }
@@ -504,7 +497,7 @@ func TestProgramCacheCorruptEntry(t *testing.T) {
 	}
 
 	forEachDevice(t, func(t *testing.T, dev *device, log logrus.FieldLogger, hook *logtest.Hook) {
-		openWorker(t, dev, log, 4)
+		openWorker(t, dev, log, 10)
 
 		keys := cacheEntries(t, dev.cache.dir)
 		require.Len(t, keys, 1)
@@ -514,14 +507,14 @@ func TestProgramCacheCorruptEntry(t *testing.T) {
 				test.corrupt(t, dev.cache, keys[0])
 				hook.Reset()
 
-				w := openWorker(t, dev, log, 4)
+				w := openWorker(t, dev, log, 10)
 
 				require.Equal(t, 1, logged(hook, logCacheRejected))
 				require.Zero(t, logged(hook, logCacheHit))
 				require.Equal(t, 1, logged(hook, logBuilt))
 				require.Equal(t, 1, logged(hook, logCacheStored))
 
-				requireReference(t, w, testSeed("corrupt"), 9)
+				requireReference(t, w, testSeed("corrupt"), 12, 7, 1)
 
 				// The entry was replaced by a binary the driver takes.
 				require.Equal(t, keys, cacheEntries(t, dev.cache.dir))
@@ -532,12 +525,12 @@ func TestProgramCacheCorruptEntry(t *testing.T) {
 
 				hook.Reset()
 
-				again := openWorker(t, dev, log, 4)
+				again := openWorker(t, dev, log, 10)
 
 				require.Equal(t, 1, logged(hook, logCacheHit))
 				require.Zero(t, logged(hook, logBuilt))
 
-				requireReference(t, again, testSeed("corrupt"), 6)
+				requireReference(t, again, testSeed("corrupt"), 12, 7, 1)
 			})
 		}
 	})
@@ -549,11 +542,11 @@ func TestProgramCacheUnusable(t *testing.T) {
 			uncached := *dev
 			uncached.cache = nil
 
-			w := openWorker(t, &uncached, log, 4)
+			w := openWorker(t, &uncached, log, 10)
 
 			require.Equal(t, 1, logged(hook, logBuilt))
 			require.Zero(t, logged(hook, logCacheStored))
-			requireReference(t, w, testSeed("unusable"), 6)
+			requireReference(t, w, testSeed("unusable"), 12, 7, 1)
 		})
 
 		t.Run("directory is a file", func(t *testing.T) {
@@ -565,12 +558,12 @@ func TestProgramCacheUnusable(t *testing.T) {
 
 			hook.Reset()
 
-			w := openWorker(t, &blocked, log, 4)
+			w := openWorker(t, &blocked, log, 10)
 
 			require.Equal(t, 1, logged(hook, logBuilt))
 			require.Zero(t, logged(hook, logCacheStored))
 			require.Equal(t, 1, logged(hook, "failed to cache the opencl program"))
-			requireReference(t, w, testSeed("unusable"), 6)
+			requireReference(t, w, testSeed("unusable"), 12, 7, 1)
 		})
 
 		require.Empty(t, cacheEntries(t, dev.cache.dir))
@@ -595,12 +588,22 @@ func (c *expiringContext) Err() error {
 
 func TestCancelBetweenLaunches(t *testing.T) {
 	forEachDevice(t, func(t *testing.T, dev *device, log logrus.FieldLogger, _ *logtest.Hook) {
-		w := openWorker(t, dev, log, 4)
-		job := gpu.TreeJob{Prefix: vrf.KernelPrefix(testSeed("cancel")), Depth: 12}
+		// A job checks the context once at its start, after each of the subtree
+		// launches and once after the reduce launches.
+		const checksOfJob = 2 + subtreeParts
 
-		// A job checks the context once at its start, after each of the 8 subtree
-		// launches and once after the reduce launches: 10 checks.
-		for checks := range int64(10) {
+		w := openWorker(t, dev, log, gpu.MinSubtreeHeight)
+		// Every subtree is a launch of its own: 16 subtrees, 16 launches.
+		w.minPart = 1
+
+		job := gpu.TreeJob{
+			Prefix: vrf.KernelPrefix(testSeed("cancel")),
+			Height: 14,
+			First:  3,
+			Count:  subtreeParts / 16,
+		}
+
+		for checks := range int64(checksOfJob) {
 			ctx := &expiringContext{Context: t.Context()}
 			ctx.checks.Store(checks)
 
@@ -610,26 +613,25 @@ func TestCancelBetweenLaunches(t *testing.T) {
 		}
 
 		ctx := &expiringContext{Context: t.Context()}
-		ctx.checks.Store(10)
+		ctx.checks.Store(checksOfJob)
 
 		result, err := w.HashTree(ctx, job)
 		require.NoError(t, err)
 		require.NotNil(t, result)
 		require.Equal(t, int64(0), ctx.checks.Load())
 
-		requireReference(t, w, testSeed("cancel"), 12)
+		requireReference(t, w, testSeed("cancel"), 14, 3, 1)
 	})
 }
 
 func TestConcurrentJobs(t *testing.T) {
 	forEachDevice(t, func(t *testing.T, dev *device, log logrus.FieldLogger, _ *logtest.Hook) {
-		w := openWorker(t, dev, log, 3)
+		w := openWorker(t, dev, log, gpu.MinSubtreeHeight)
 
 		type outcome struct {
-			depth int
-			seed  [32]byte
-			got   *gpu.TreeResult
-			err   error
+			job gpu.TreeJob
+			got *gpu.TreeResult
+			err error
 		}
 
 		outcomes := make([]outcome, 12)
@@ -637,13 +639,15 @@ func TestConcurrentJobs(t *testing.T) {
 		var group sync.WaitGroup
 
 		for i := range outcomes {
-			outcomes[i].depth = 5 + i%4
-			outcomes[i].seed = testSeed(fmt.Sprintf("concurrent %d", i%3))
+			outcomes[i].job = gpu.TreeJob{
+				Prefix: vrf.KernelPrefix(testSeed(fmt.Sprintf("concurrent %d", i%3))),
+				Height: gpu.MinSubtreeHeight + i%4,
+				First:  uint64(50 * i),
+				Count:  1 + i%2,
+			}
 
 			group.Go(func() {
-				outcomes[i].got, outcomes[i].err = w.HashTree(t.Context(), gpu.TreeJob{
-					Prefix: vrf.KernelPrefix(outcomes[i].seed), Depth: outcomes[i].depth,
-				})
+				outcomes[i].got, outcomes[i].err = w.HashTree(t.Context(), outcomes[i].job)
 			})
 		}
 
@@ -653,23 +657,20 @@ func TestConcurrentJobs(t *testing.T) {
 			require.NoError(t, outcome.err)
 
 			want, err := gputest.NewReferenceWorker(w.Info(), w.SubtreeHeight()).HashTree(
-				t.Context(), gpu.TreeJob{
-					Prefix: vrf.KernelPrefix(outcome.seed), Depth: outcome.depth,
-				})
+				t.Context(), outcome.job)
 			require.NoError(t, err)
 			require.Equal(t, want, outcome.got)
 		}
 	})
 }
 
-// TestDepth20 hashes a tree of a million leaves the way the key generator does: with the
+// TestKey hashes a key over a million slots the way the key generator does: with the
 // default subtree height, through the device hasher, which verifies the result.
-func TestDepth20(t *testing.T) {
-	const depth = 20
+func TestKey(t *testing.T) {
+	slots := pq.Range{First: 1 << 24, Last: 1<<24 + 1<<20 - 1}
+	seed := testSeed("key")
 
-	seed := testSeed("depth 20")
-
-	want, err := vrf.ComputeState(t.Context(), seed, depth)
+	want, err := vrf.ComputeKey(t.Context(), seed, slots)
 	require.NoError(t, err)
 
 	forEachDevice(t, func(t *testing.T, dev *device, log logrus.FieldLogger, _ *logtest.Hook) {
@@ -682,15 +683,85 @@ func TestDepth20(t *testing.T) {
 		require.Equal(t, dev.info.ID()+" ("+dev.info.Name+")", hasher.Name())
 
 		for range 2 {
-			state, err := hasher.TreeState(t.Context(), seed, depth)
+			key, err := hasher.Key(t.Context(), seed, slots)
 			require.NoError(t, err)
-			require.Equal(t, want, state)
+			require.Equal(t, want, key)
 		}
 
 		// Closing the hasher closes the worker.
 		require.NoError(t, hasher.Close())
 
-		_, err = hasher.TreeState(t.Context(), seed, depth)
+		_, err = hasher.Key(t.Context(), seed, slots)
+		require.ErrorIs(t, err, errClosed)
+	})
+}
+
+// TestHashXMSS hashes nodes of leanXMSS keys and compares them with the reference
+// worker's, which hashes them with the tree of the xmss package.
+func TestHashXMSS(t *testing.T) {
+	tests := []struct {
+		name   string
+		leaves pq.Range
+		first  uint32
+		count  int
+	}{
+		{"first node", pq.FullRange, 0, 1},
+		{"nodes in the middle of the tree", pq.FullRange, 0x2a5c37, 3},
+		{"last nodes of the tree", pq.FullRange, 1<<22 - 2, 2},
+		{"pruned key", pq.Range{First: 5000, Last: 1 << 20}, 5, 4},
+		{"the same buffer again", pq.Range{First: 5000, Last: 1 << 20}, 100, 4},
+	}
+
+	forEachDevice(t, func(t *testing.T, dev *device, log logrus.FieldLogger, _ *logtest.Hook) {
+		w := openWorker(t, dev, log, gpu.MinSubtreeHeight)
+		reference := gputest.NewReferenceWorker(w.Info(), w.SubtreeHeight())
+
+		for _, test := range tests {
+			tree, err := xmss.NewTree(testSeed("xmss "+test.name), test.leaves)
+			require.NoError(t, err)
+
+			job := gpu.XMSSJob{Key: tree.KernelKey(), First: test.first, Count: test.count}
+
+			want, err := reference.HashXMSS(t.Context(), job)
+			require.NoError(t, err)
+
+			got, err := w.HashXMSS(t.Context(), job)
+			require.NoError(t, err, test.name)
+			require.Equal(t, want, got, test.name)
+		}
+
+		for _, job := range []gpu.XMSSJob{
+			{}, {Count: -1}, {Count: gpu.MaxXMSSNodes + 1}, {First: 1 << 22, Count: 1},
+			{First: 1<<22 - 1, Count: 2},
+		} {
+			result, err := w.HashXMSS(t.Context(), job)
+			require.ErrorContains(t, err, "leanXMSS nodes")
+			require.Nil(t, result)
+		}
+
+		// A buffer that is larger than the device allows.
+		limit := w.maxAlloc
+		w.maxAlloc = 1024
+
+		_, err := w.HashXMSS(t.Context(), gpu.XMSSJob{Count: 1})
+		require.EqualError(t, err, fmt.Sprintf(
+			"the leanXMSS node buffer needs 1 MiB, %s allows 0 MiB per allocation", dev.info.Name))
+
+		w.maxAlloc = limit
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		result, err := w.HashXMSS(ctx, gpu.XMSSJob{Count: 1})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, result)
+
+		// Trees and leanXMSS keys are hashed by one worker in turn.
+		requireReference(t, w, testSeed("after xmss"), 11, 3, 2)
+
+		require.NoError(t, w.Close())
+
+		_, err = w.HashXMSS(t.Context(), gpu.XMSSJob{Count: 1})
 		require.ErrorIs(t, err, errClosed)
 	})
 }

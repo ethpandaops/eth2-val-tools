@@ -197,6 +197,57 @@ func TestRecordFileWriteAt(t *testing.T) {
 	}
 }
 
+func TestRecordFileReadAt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "records.bin")
+	require.NoError(t, os.WriteFile(path, []byte("aaaabbbbcc"), 0o644))
+
+	file := openTestRecordFile(t, path, 4)
+
+	tests := []struct {
+		name   string
+		index  uint64
+		offset int
+		n      int
+		want   string
+	}{
+		{name: "a whole record", index: 1, offset: 0, n: 4, want: "bbbb"},
+		{name: "the start of a record", index: 0, offset: 0, n: 2, want: "aa"},
+		{name: "the end of a record", index: 1, offset: 3, n: 1, want: "b"},
+		{name: "nothing", index: 1, offset: 4, n: 0, want: ""},
+		{name: "a record the file ends in", index: 2, offset: 0, n: 4, want: "cc\x00\x00"},
+		{name: "bytes past the end of the file", index: 2, offset: 2, n: 2, want: "\x00\x00"},
+		{name: "a record past the end of the file", index: 9, offset: 1, n: 3, want: "\x00\x00\x00"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			data, err := file.ReadAt(test.index, test.offset, test.n)
+			require.NoError(t, err)
+			assert.Equal(t, []byte(test.want), append([]byte{}, data...))
+		})
+	}
+
+	rejects := []struct {
+		name   string
+		offset int
+		n      int
+		want   string
+	}{
+		{"negative offset", -1, 1, "1 bytes at offset -1 are not within a record of 4 bytes of "},
+		{"negative length", 0, -1, "-1 bytes at offset 0 are not within a record of 4 bytes of "},
+		{"offset past the record", 5, 0, "0 bytes at offset 5 are not within a record of 4 bytes of "},
+		{"length past the record", 2, 3, "3 bytes at offset 2 are not within a record of 4 bytes of "},
+	}
+
+	for _, test := range rejects {
+		t.Run(test.name, func(t *testing.T) {
+			data, err := file.ReadAt(0, test.offset, test.n)
+			require.EqualError(t, err, test.want+path)
+			assert.Nil(t, data)
+		})
+	}
+}
+
 func TestRecordFileGrow(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "records.bin")
 	file := openTestRecordFile(t, path, 4)
