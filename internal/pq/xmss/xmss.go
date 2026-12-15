@@ -19,18 +19,18 @@ import (
 
 const (
 	// PublicKeySize is the length in bytes of a leanXMSS public key: the root of its
-	// tree and its public parameter, 18 bytes each.
-	PublicKeySize = 36
+	// tree and its public parameter, 20 bytes each.
+	PublicKeySize = 40
 	// MessageSize is the length in bytes of the message a leanXMSS key signs.
-	MessageSize = 36
+	MessageSize = 40
 	// SignatureSize is the length in bytes of a leanXMSS signature.
-	SignatureSize = 1894
+	SignatureSize = 2264
 
 	// cacheLevel is the level of the tree a tree cache holds: a node of it has 2^10
 	// leaves below it.
 	cacheLevel = 10
 	// cacheNodeSize is the length in bytes of a node of the tree.
-	cacheNodeSize = 18
+	cacheNodeSize = 20
 	// cacheHeaderSize is the length of the range a tree cache starts with: the first
 	// and the last leaf, 4 little-endian bytes each.
 	cacheHeaderSize = 8
@@ -41,7 +41,7 @@ var ErrUnsupported = errors.New("this build has no leanXMSS support: rebuild wit
 
 // CacheSize is the length in bytes of the tree cache of a key over leaves, as
 // PublicKeyAndCache returns it: the range, then the nodes of level 10 of the tree that
-// have a leaf of the range below them. The cache of the full key is 72 MiB.
+// have a leaf of the range below them. The cache of the full key is 80 MiB.
 func CacheSize(leaves pq.Range) int {
 	nodes := int(leaves.Last>>cacheLevel-leaves.First>>cacheLevel) + 1
 

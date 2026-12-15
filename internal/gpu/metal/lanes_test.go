@@ -97,19 +97,17 @@ func shakeBlock(message []byte) []byte {
 }
 
 // shaderLeafBlock is what leaf() of vrf.metal absorbs.
-func shaderLeafBlock(se, so [9]uint32, index uint64) *shaderBlock {
+func shaderLeafBlock(se, so [5]uint32, index uint64) *shaderBlock {
 	var b shaderBlock
 
 	b.e[0], b.o[0] = 0xa9baface, 0x10023111
 
-	for k := range 4 {
-		b.e[1+k] = se[2*k] | se[2*k+1]<<16
-		b.o[1+k] = so[2*k] | so[2*k+1]<<16
+	for k := range 5 {
+		b.e[1+k], b.o[1+k] = se[k], so[k]
 	}
 
-	ie, io := shaderInterleave(index)
-	b.e[5], b.o[5] = se[8]|ie<<16, so[8]|io<<16
-	b.e[6], b.o[6] = ie>>16|0x00070000, io>>16|0x00030000
+	b.e[6], b.o[6] = shaderInterleave(index)
+	b.e[7], b.o[7] = 0x7, 0x3
 	b.o[16] = 0x80000000
 
 	return &b
@@ -119,30 +117,22 @@ func shaderLeafBlock(se, so [9]uint32, index uint64) *shaderBlock {
 func shaderPairBlock(l, r []uint32) *shaderBlock {
 	var b shaderBlock
 
-	for k := range 4 {
+	for k := range 5 {
 		b.e[k], b.o[k] = l[2*k], l[2*k+1]
+		b.e[5+k], b.o[5+k] = r[2*k], r[2*k+1]
 	}
 
-	b.e[4], b.o[4] = l[8]|r[0]<<16, l[9]|r[1]<<16
-
-	for k := range 4 {
-		b.e[5+k] = r[2*k]>>16 | r[2*k+2]<<16
-		b.o[5+k] = r[2*k+1]>>16 | r[2*k+3]<<16
-	}
-
-	b.e[9], b.o[9] = 0x7, 0x3
+	b.e[10], b.o[10] = 0x7, 0x3
 	b.o[16] = 0x80000000
 
 	return &b
 }
 
-// shaderSecretWords reads the 9 words of a secret from pos of a squeezed block the way
-// subtree() of vrf.metal does. The secret must not cross the end of the block.
-func shaderSecretWords(b *shaderBlock, pos uint32) (se, so [9]uint32) {
-	for k := range 9 {
-		shift := 16 * (pos & 1)
-		se[k] = b.e[pos>>1] >> shift & 0xffff
-		so[k] = b.o[pos>>1] >> shift & 0xffff
+// shaderSecretLanes reads the 5 lanes of a secret from lane pos of a squeezed block the
+// way subtree() of vrf.metal does. The secret must not cross the end of the block.
+func shaderSecretLanes(b *shaderBlock, pos uint32) (se, so [5]uint32) {
+	for k := range 5 {
+		se[k], so[k] = b.e[pos], b.o[pos]
 		pos++
 	}
 
@@ -296,14 +286,13 @@ func TestPrefixToLanesKernelContract(t *testing.T) {
 	}
 }
 
-// The secrets of a batch are read from the squeezed stream in 32-bit words, each of
-// which is 16 bits of e and 16 bits of o of its lane. leaf() packs the words of a
-// secret, the index of the leaf and the padding into the block SHAKE256 absorbs for
-// "VRF_LEAF" | secret | le64(index).
+// The secrets of a batch are read from the squeezed stream lane by lane, each lane as
+// its e and o words. leaf() packs the lanes of a secret, the index of the leaf and the
+// padding into the block SHAKE256 absorbs for "VRF_LEAF" | secret | le64(index).
 func TestShaderLeafBlock(t *testing.T) {
 	random := lanesRandom()
 
-	// A squeezed block: 34 words of the stream.
+	// A squeezed block: 17 lanes of the stream.
 	var squeezed shaderBlock
 
 	stream := make([]byte, 0, 136)
@@ -316,9 +305,9 @@ func TestShaderLeafBlock(t *testing.T) {
 
 	indexes := []uint64{0, 1, 1023, 1024, 1<<32 - 1, 0x89ABCDEF, 0x0123456789ABCDEF}
 
-	for pos := uint32(0); pos+9 <= 34; pos++ {
-		se, so := shaderSecretWords(&squeezed, pos)
-		secret := stream[4*pos : 4*pos+36]
+	for pos := uint32(0); pos+5 <= 17; pos++ {
+		se, so := shaderSecretLanes(&squeezed, pos)
+		secret := stream[8*pos : 8*pos+40]
 
 		for _, index := range indexes {
 			message := append([]byte("VRF_LEAF"), secret...)
@@ -390,20 +379,16 @@ func TestNodeFromLanes(t *testing.T) {
 		require.Len(t, words, nodeLanes)
 		require.Equal(t, node, nodeFromLanes(words))
 
-		// The last lane of a node holds 4 bytes: the high halves of its words are 0.
-		require.Zero(t, words[8]>>16)
-		require.Zero(t, words[9]>>16)
-
 		// Words after the node are not part of it.
 		require.Equal(t, node, nodeFromLanes(append(words, 0xFFFFFFFF, 0xFFFFFFFF)))
 	}
 
-	// Byte 0 of the node is in the low bits of the first pair of words, byte 35 in bits
-	// 8 to 15 of the last pair.
-	first := nodeFromLanes([]uint32{0b0001, 0b0010, 0, 0, 0, 0, 0, 0, 0, 1 << 15})
+	// Byte 0 of the node is in the low bits of the first pair of words, byte 39 in the
+	// high bits of the last pair.
+	first := nodeFromLanes([]uint32{0b0001, 0b0010, 0, 0, 0, 0, 0, 0, 0, 1 << 31})
 	want := gpu.Node{}
 	want[0] = 0b00001001
-	want[35] = 0x80
+	want[39] = 0x80
 	require.Equal(t, want, first)
 }
 

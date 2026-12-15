@@ -233,7 +233,7 @@ func TestNewLayoutRejects(t *testing.T) {
 func TestNodesFromDevice(t *testing.T) {
 	lanes := []uint64{
 		0x0807060504030201, 0x100f0e0d0c0b0a09, 0x1817161514131211, 0x201f1e1d1c1b1a19,
-		0xffffffff24232221, 0xaaaaaaaaaaaaaaaa,
+		0x2827262524232221, 0xaaaaaaaaaaaaaaaa,
 	}
 
 	var want gpu.Node
@@ -241,7 +241,7 @@ func TestNodesFromDevice(t *testing.T) {
 		want[i] = byte(i + 1)
 	}
 
-	// The 4 bytes after a node and the lanes after it are not part of it.
+	// The lanes after a node are not part of it.
 	assert.Equal(t, want, gpu.NodeFromLanes(lanes))
 
 	buffer := make([]byte, 2*gpu.NodeBufferSize+7)
@@ -298,14 +298,14 @@ func TestNewXMSSLayout(t *testing.T) {
 }
 
 func TestXMSSNodesFromDevice(t *testing.T) {
-	lanes := []uint64{0x0807060504030201, 0x100f0e0d0c0b0a09, 0xffffffffffff1211, 0xaaaaaaaaaaaaaaaa}
+	lanes := []uint64{0x0807060504030201, 0x100f0e0d0c0b0a09, 0xffffffff14131211, 0xaaaaaaaaaaaaaaaa}
 
 	var want gpu.XMSSNode
 	for i := range want {
 		want[i] = byte(i + 1)
 	}
 
-	// The 6 bytes after a node and the lanes after it are not part of it.
+	// The 4 bytes after a node and the lanes after it are not part of it.
 	assert.Equal(t, want, gpu.XMSSNodeFromLanes(lanes))
 
 	buffer := make([]byte, 2*gpu.XMSSNodeBufferSize+5)

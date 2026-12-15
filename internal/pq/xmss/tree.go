@@ -20,13 +20,13 @@ import (
 // are hashed one by one, so that they can be hashed on all cores or on a GPU, be stored
 // as they come and be continued after a stop. The tests compare the keys with leanVM's.
 //
-// The scheme (n = 18 bytes, P the public parameter, S the seed, A a 22-byte address):
+// The scheme (n = 20 bytes, P the public parameter, S the seed, A a 22-byte address):
 //
 //	Th(P, A, x)       the first n bytes of Keccak-256(P | A | x)
-//	P | SK.prf        SHAKE256("leanXMSS" | 0^2 | BE32(first) | BE32(last) | A(KEYS) | S)
-//	chain starts e    SHAKE256(P | A(WOTS_PRF, e) | S) read to 72 n bytes, n per chain
+//	P | SK.prf        SHAKE256("leanXMSS" | 0^4 | BE32(first) | BE32(last) | A(KEYS) | S)
+//	chain starts e    SHAKE256(P | A(WOTS_PRF, e) | S) read to 80 n bytes, n per chain
 //	chain step        Th(P, A(CHAIN, e, chain, step), value), 3 steps per chain
-//	leaf e            Th(P, A(WOTS_PK, e), the 72 chain ends)
+//	leaf e            Th(P, A(WOTS_PK, e), the 80 chain ends)
 //	node              Th(P, A(TREE, 0, level, index), left | right)
 //	surrogate         the first n bytes of SHAKE256(P | A(SURROGATE, 0, level, index) | S)
 //
@@ -41,13 +41,13 @@ const (
 	// TreeHeight is the height of the tree: 2^32 leaves.
 	TreeHeight = 32
 
-	paramSize = 18
+	paramSize = 20
 	adrsSize  = 22
 	// prefixSize is the length of P | A, after which the values of Th start.
 	prefixSize = paramSize + adrsSize
 	// wotsChains is the number of hash chains of a one-time key, wotsSteps the number
 	// of steps of a chain.
-	wotsChains = 72
+	wotsChains = 80
 	wotsSteps  = 3
 
 	seedTag = "leanXMSS"
@@ -123,8 +123,8 @@ func NewTree(seed [32]byte, leaves pq.Range) (*Tree, error) {
 	var prefix [paramSize]byte
 
 	copy(prefix[:], seedTag)
-	binary.BigEndian.PutUint32(prefix[10:], leaves.First)
-	binary.BigEndian.PutUint32(prefix[14:], leaves.Last)
+	binary.BigEndian.PutUint32(prefix[12:], leaves.First)
+	binary.BigEndian.PutUint32(prefix[16:], leaves.Last)
 
 	a := adrs(adrsKeys, 0, 0, 0)
 
@@ -240,7 +240,7 @@ func (t *Tree) surrogate(level int, index uint32) (out Node) {
 // Leaf is the leaf with the index e, the public key of its one-time key, whether e is
 // in the range of the key or not.
 func (t *Tree) Leaf(e uint32) Node {
-	// The buffer of the leaf: P | A | the 72 chain ends. The starts of the chains are
+	// The buffer of the leaf: P | A | the 80 chain ends. The starts of the chains are
 	// read into the place of the ends and walked there.
 	var buf [prefixSize + wotsChains*NodeSize]byte
 

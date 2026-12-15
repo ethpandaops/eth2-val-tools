@@ -1,6 +1,7 @@
 package registration
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -16,37 +17,30 @@ import (
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/xmss"
 )
 
-// popVector is a proof of possession of testdata/leanxmss_pop.json, which is taken from
-// the test vectors of the registration contracts (ethereum/sys-asm#60 at a38d73b).
-type popVector struct {
+// requestVector is testdata/sys_asm_62_request.json: the request with a real proof of
+// possession that the test of the validator registration contract sends
+// (ethereum/sys-asm#62 at 31048c8, test/PQRegistration.t.sol).
+type requestVector struct {
 	ChainID    string `json:"chainId"`
+	PopDomain  string `json:"popDomain"`
 	BLSPubkey  string `json:"blsPubkey"`
 	XMSSPubkey string `json:"xmssPubkey"`
-	PQData     string `json:"pqData"`
-	Message    string `json:"message"`
+	VRFData    string `json:"vrfData"`
 	LeafIndex  uint32 `json:"leafIndex"`
-	Signature  string `json:"signature"`
+	Calldata   string `json:"calldata"`
 }
 
-type popVectors struct {
-	ChainID    string      `json:"chainId"`
-	PopDomain  string      `json:"popDomain"`
-	Proofs     []popVector `json:"proofs"`
-	OtherChain popVector   `json:"otherChain"`
-}
-
-func loadVectors(t *testing.T) popVectors {
+func loadVector(t *testing.T) requestVector {
 	t.Helper()
 
-	data, err := os.ReadFile("testdata/leanxmss_pop.json")
+	data, err := os.ReadFile("testdata/sys_asm_62_request.json")
 	require.NoError(t, err)
 
-	var vectors popVectors
+	var vector requestVector
 
-	require.NoError(t, json.Unmarshal(data, &vectors))
-	require.NotEmpty(t, vectors.Proofs)
+	require.NoError(t, json.Unmarshal(data, &vector))
 
-	return vectors
+	return vector
 }
 
 func unhex(t *testing.T, s string) []byte {
@@ -68,44 +62,46 @@ func chainID(t *testing.T, s string) uint64 {
 }
 
 func TestPopDomain(t *testing.T) {
-	vectors := loadVectors(t)
+	vector := loadVector(t)
 	domain := PopDomain()
 
-	assert.Equal(t, strings.TrimPrefix(vectors.PopDomain, "0x"), hex.EncodeToString(domain[:]))
+	assert.Equal(t, strings.TrimPrefix(vector.PopDomain, "0x"), hex.EncodeToString(domain[:]))
 }
 
-func TestMessageVectors(t *testing.T) {
-	vectors := loadVectors(t)
+// TestContractVector reads the request of the contract test as a Request, and checks its
+// proof of possession with leanVM.
+func TestContractVector(t *testing.T) {
+	vector := loadVector(t)
+	calldata := unhex(t, vector.Calldata)
+	bls := [BLSPubkeySize]byte(unhex(t, vector.BLSPubkey))
+	pubkey := [xmss.PublicKeySize]byte(unhex(t, vector.XMSSPubkey))
+	pqData := append(pubkey[:], unhex(t, vector.VRFData)...)
 
-	other := vectors.OtherChain
-	cases := make([]popVector, 0, len(vectors.Proofs)+1)
+	require.Len(t, calldata, BLSPubkeySize+xmss.PublicKeySize+VRFDataSize+ProofSize)
 
-	for _, proof := range vectors.Proofs {
-		proof.ChainID = vectors.ChainID
-		cases = append(cases, proof)
+	proof := calldata[BLSPubkeySize+len(pqData):]
+
+	var signature [xmss.SignatureSize]byte
+
+	binary.LittleEndian.PutUint32(signature[:], vector.LeafIndex)
+	copy(signature[4:], proof[4:])
+
+	request := Request{BLSPubkey: bls, PQData: pqData, LeafIndex: vector.LeafIndex, Signature: signature}
+	assert.Equal(t, calldata, request.Calldata())
+
+	if !xmss.Supported {
+		return
 	}
 
-	cases = append(cases, other)
+	id := chainID(t, vector.ChainID)
+	message := Message(id, bls, pubkey)
 
-	for _, tt := range cases {
-		t.Run(tt.BLSPubkey[:10]+"_"+tt.ChainID, func(t *testing.T) {
-			bls := [BLSPubkeySize]byte(unhex(t, tt.BLSPubkey))
-			pubkey := [xmss.PublicKeySize]byte(unhex(t, tt.XMSSPubkey))
+	require.NoError(t, xmss.Verify(pubkey, message, signature))
+	require.Error(t, xmss.Verify(pubkey, Message(id+1, bls, pubkey), signature),
+		"the proof is bound to the chain")
 
-			message := Message(chainID(t, tt.ChainID), bls, pubkey)
-			assert.Equal(t, strings.TrimPrefix(tt.Message, "0x"), hex.EncodeToString(message[:]))
-
-			if !xmss.Supported {
-				return
-			}
-
-			signature := [xmss.SignatureSize]byte(unhex(t, tt.Signature))
-			require.NoError(t, xmss.Verify(pubkey, message, signature))
-
-			message[0] ^= 1
-			require.Error(t, xmss.Verify(pubkey, message, signature))
-		})
-	}
+	message[0] ^= 1
+	require.Error(t, xmss.Verify(pubkey, message, signature))
 }
 
 func TestNew(t *testing.T) {
@@ -118,7 +114,7 @@ func TestNew(t *testing.T) {
 		seed = [32]byte{4, 5, 6}
 	)
 
-	leaves := pq.Range{First: 0, Last: 15}
+	leaves := pq.Range{First: 0x0102, Last: 0x0111}
 
 	key, err := xmss.NewSecretKey(seed, leaves)
 	require.NoError(t, err)
@@ -142,15 +138,19 @@ func TestNew(t *testing.T) {
 	require.Error(t, xmss.Verify(pubkey, Message(31338, bls, pubkey), request.Signature),
 		"the proof is bound to the chain")
 
+	assert.Equal(t, leaves.First, request.LeafIndex)
+	assert.Equal(t, leaves.First, binary.LittleEndian.Uint32(request.Signature[:]))
+
 	calldata := request.Calldata()
-	require.Len(t, calldata, 2014, "the validator request of EIP-8483")
+	require.Len(t, calldata, 2392, "the validator request of ethereum/sys-asm#62")
 	assert.Equal(t, bls[:], calldata[:48])
-	assert.Equal(t, request.PQData, calldata[48:120])
-	assert.Equal(t, request.Signature[:], calldata[120:])
+	assert.Equal(t, request.PQData, calldata[48:128])
+	assert.Equal(t, leaves.First, binary.BigEndian.Uint32(calldata[128:]))
+	assert.Equal(t, request.Signature[4:], calldata[132:])
 
 	builder, err := New(31337, bls, key, nil)
 	require.NoError(t, err)
-	require.Len(t, builder.Calldata(), 1978, "the builder request of EIP-8483")
+	require.Len(t, builder.Calldata(), 2352, "the builder request of ethereum/sys-asm#62")
 	assert.Equal(t, pubkey[:], builder.PQData)
 
 	again, err := New(31337, bls, key, vrfData)
@@ -171,20 +171,5 @@ func TestNew(t *testing.T) {
 	assert.Equal(t, request, fromCache)
 
 	_, err = New(31337, bls, key, vrfData[:32])
-	require.EqualError(t, err, "VRF data of 32 bytes, want 36")
-}
-
-func TestNewRejects(t *testing.T) {
-	if !xmss.Supported {
-		t.Skip("no leanXMSS support in this build")
-	}
-
-	key, err := xmss.NewSecretKey([32]byte{}, pq.Range{First: 1, Last: 8})
-	require.NoError(t, err)
-
-	defer key.Close()
-
-	_, err = New(1, [BLSPubkeySize]byte{}, key, nil)
-	require.EqualError(t, err,
-		"the proof of possession is signed at leaf 0, which is not in the leaves 1:8 of the key")
+	require.EqualError(t, err, "VRF data of 32 bytes, want 40")
 }

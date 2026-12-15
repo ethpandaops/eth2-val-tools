@@ -95,55 +95,44 @@ static inline void il(ulong v, thread uint &e, thread uint &o) {
     o = squeeze(lo >> 1) | (squeeze(hi >> 1) << 16);
 }
 
-// A node is 36 bytes: the 4 lanes e[0..3], o[0..3] and the low half of lane 4, which is
-// the low 16 bits of e[4] and of o[4]. It is stored as 10 words, e and o of each lane in
-// turn. A 32-bit word of a lane is 16 bits of e and 16 bits of o, so moving a value by
-// 32 bits moves e and o by 16.
+// A node is 40 bytes: the 5 lanes e[0..4], o[0..4], stored as 10 words, e and o of each
+// lane in turn.
 
-// SHAKE256_36("VRF_LEAF" | secret | le64(index)). The secret is 9 words of the squeezed
-// stream: se and so hold the 16 bits of e and of o of each word.
+// SHAKE256_40("VRF_LEAF" | secret | le64(index)). The secret is 5 lanes of the squeezed
+// stream: se and so hold the e and o words of each lane.
 static inline void leaf(thread uint *se, thread uint *so, ulong index, thread uint *out) {
     uint e[25], o[25];
     for (int k = 0; k < 25; k++) { e[k] = 0; o[k] = 0; }
     e[0] = 0xa9bafaceu; o[0] = 0x10023111u;
-    for (int k = 0; k < 4; k++) {
-        e[1 + k] = se[2 * k] | (se[2 * k + 1] << 16);
-        o[1 + k] = so[2 * k] | (so[2 * k + 1] << 16);
-    }
-    uint ie, io;
-    il(index, ie, io);
-    e[5] = se[8] | (ie << 16); o[5] = so[8] | (io << 16);
-    // The index above bit 32, then the byte 0x1f of SHAKE256 at bit 32.
-    e[6] = (ie >> 16) | 0x00070000u; o[6] = (io >> 16) | 0x00030000u;
+    for (int k = 0; k < 5; k++) { e[1 + k] = se[k]; o[1 + k] = so[k]; }
+    il(index, e[6], o[6]);
+    // The byte 0x1f of SHAKE256 at bit 0 of lane 7.
+    e[7] = 0x7u; o[7] = 0x3u;
     o[16] = 0x80000000u;
     keccak_f(e, o);
-    for (int k = 0; k < 4; k++) { out[2 * k] = e[k]; out[2 * k + 1] = o[k]; }
-    out[8] = e[4] & 0xffffu; out[9] = o[4] & 0xffffu;
+    for (int k = 0; k < 5; k++) { out[2 * k] = e[k]; out[2 * k + 1] = o[k]; }
 }
 
-// SHAKE256_36(l | r).
+// SHAKE256_40(l | r).
 static inline void pair(thread uint *l, thread uint *r, thread uint *out) {
     uint e[25], o[25];
     for (int k = 0; k < 25; k++) { e[k] = 0; o[k] = 0; }
-    for (int k = 0; k < 4; k++) { e[k] = l[2 * k]; o[k] = l[2 * k + 1]; }
-    e[4] = l[8] | (r[0] << 16); o[4] = l[9] | (r[1] << 16);
-    for (int k = 0; k < 4; k++) {
-        e[5 + k] = (r[2 * k] >> 16) | (r[2 * k + 2] << 16);
-        o[5 + k] = (r[2 * k + 1] >> 16) | (r[2 * k + 3] << 16);
+    for (int k = 0; k < 5; k++) {
+        e[k] = l[2 * k]; o[k] = l[2 * k + 1];
+        e[5 + k] = r[2 * k]; o[5 + k] = r[2 * k + 1];
     }
-    // The byte 0x1f of SHAKE256 at bit 0 of lane 9.
-    e[9] = 0x7u; o[9] = 0x3u;
+    // The byte 0x1f of SHAKE256 at bit 0 of lane 10.
+    e[10] = 0x7u; o[10] = 0x3u;
     o[16] = 0x80000000u;
     keccak_f(e, o);
-    for (int k = 0; k < 4; k++) { out[2 * k] = e[k]; out[2 * k + 1] = o[k]; }
-    out[8] = e[4] & 0xffffu; out[9] = o[4] & 0xffffu;
+    for (int k = 0; k < 5; k++) { out[2 * k] = e[k]; out[2 * k + 1] = o[k]; }
 }
 
 // Thread tid writes the root of subtree t = first + base + tid (leaves t << SUBH up to
 // ((t + 1) << SUBH) - 1) to node base + tid of out. SUBH is at least 10: the secrets of
-// the 2^10 leaves of a batch are the first 1024 * 36 bytes of
-// SHAKE256("VRF_SECRET" | seed | le64(batch)), read word by word from the squeezed
-// state, which is permuted again when its rate of 34 words is used up.
+// the 2^10 leaves of a batch are the first 1024 * 40 bytes of
+// SHAKE256("VRF_SECRET" | seed | le64(batch)), read lane by lane from the squeezed
+// state, which is permuted again when its rate of 17 lanes is used up.
 kernel void subtree(constant uint *sl [[buffer(0)]], device uint *out [[buffer(1)]],
                     constant uint &base [[buffer(2)]], constant uint &first [[buffer(3)]],
                     uint tid [[thread_position_in_grid]]) {
@@ -167,12 +156,11 @@ kernel void subtree(constant uint *sl [[buffer(0)]], device uint *out [[buffer(1
         keccak_f(e, o);
         uint pos = 0;
         for (uint s = 0; s < 1024u; s++, i++) {
-            uint se[9], so[9];
-            for (int k = 0; k < 9; k++) {
-                if (pos == 34u) { keccak_f(e, o); pos = 0; }
-                uint shift = 16u * (pos & 1u);
-                se[k] = (e[pos >> 1] >> shift) & 0xffffu;
-                so[k] = (o[pos >> 1] >> shift) & 0xffffu;
+            uint se[5], so[5];
+            for (int k = 0; k < 5; k++) {
+                if (pos == 17u) { keccak_f(e, o); pos = 0; }
+                se[k] = e[pos];
+                so[k] = o[pos];
                 pos++;
             }
             uint n[10];

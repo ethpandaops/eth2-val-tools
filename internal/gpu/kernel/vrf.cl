@@ -12,13 +12,13 @@
  *       t << subh up to ((t + 1) << subh) - 1) to node base + i of nodes.
  *       PQVRF_BATCH_LOG <= subh <= PQVRF_MAX_SUBTREE_HEIGHT.
  *   reduce(nodes, in_off, out_off, count)
- *       Work-item i < count writes SHAKE256_36(node in_off + 2i | node in_off + 2i + 1) to
+ *       Work-item i < count writes SHAKE256_40(node in_off + 2i | node in_off + 2i + 1) to
  *       node out_off + i. Offsets are node indexes, so one buffer holds every level. The
  *       ranges [in_off, in_off + 2 * count) and [out_off, out_off + count) must not
  *       overlap.
  *
  *   xmss_leaves(key, nodes, first, base, count)
- *       key    7 ulong: the public parameter (18 bytes, lanes 0..2) and the seed (32
+ *       key    7 ulong: the public parameter (20 bytes, lanes 0..2) and the seed (32
  *              bytes, lanes 3..6) of a leanXMSS key
  *       nodes  node buffer, PQXMSS_NODE_LANES ulong per node
  *       Work-item i < count writes leaf first + base + i of the key to node base + i of

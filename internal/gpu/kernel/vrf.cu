@@ -8,11 +8,11 @@
  *       up to ((t + 1) << subh) - 1) to node base + i of out.
  *       PQVRF_BATCH_LOG <= subh <= PQVRF_MAX_SUBTREE_HEIGHT.
  *   reduce(in, out, count)
- *       Thread i < count writes SHAKE256_36(in node 2i | in node 2i + 1) to out node i.
+ *       Thread i < count writes SHAKE256_40(in node 2i | in node 2i + 1) to out node i.
  *       in and out must not overlap.
  *
  *   xmss_leaves(key, out, first, base, count)
- *       key    7 u64: the public parameter (18 bytes, lanes 0..2) and the seed (32 bytes,
+ *       key    7 u64: the public parameter (20 bytes, lanes 0..2) and the seed (32 bytes,
  *              lanes 3..6) of a leanXMSS key
  *       out    node buffer, PQXMSS_NODE_LANES u64 per node
  *       Thread i < count writes leaf first + base + i of the key to node base + i of out.

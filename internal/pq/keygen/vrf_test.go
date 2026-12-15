@@ -142,9 +142,9 @@ func TestVRFStage(t *testing.T) {
 		want, err := vrf.ComputeKey(ctx, mustHex32(t, testVRFSeed), testSlots)
 		require.NoError(t, err)
 
-		assert.Equal(t, want.Root[:], keys[36:72])
-		assert.Equal(t, want.Root[:], states[:36])
-		assert.Equal(t, want.Cache, states[36:testStateSize])
+		assert.Equal(t, want.Root[:], keys[40:80])
+		assert.Equal(t, want.Root[:], states[:40])
+		assert.Equal(t, want.Cache, states[40:testStateSize])
 	})
 
 	for account := range uint64(3) {
@@ -153,8 +153,8 @@ func TestVRFStage(t *testing.T) {
 			key := keys[account*KeyRecordSize : (account+1)*KeyRecordSize]
 
 			assert.Equal(t, stateRecord(want), states[account*testStateSize:(account+1)*testStateSize])
-			assert.Equal(t, want.Root[:], key[36:])
-			assert.Equal(t, bytes.Repeat([]byte{0xa5}, 36), key[:36])
+			assert.Equal(t, want.Root[:], key[40:])
+			assert.Equal(t, bytes.Repeat([]byte{0xa5}, 40), key[:40])
 		})
 	}
 
@@ -163,7 +163,7 @@ func TestVRFStage(t *testing.T) {
 		require.Len(t, entries, 3)
 
 		for account, entry := range entries {
-			root := keys[account*KeyRecordSize+36 : (account+1)*KeyRecordSize]
+			root := keys[account*KeyRecordSize+40 : (account+1)*KeyRecordSize]
 
 			assert.Equal(t, logrus.InfoLevel, entry.Level)
 			assert.Regexp(t, fmt.Sprintf(
@@ -204,8 +204,8 @@ func TestVRFStageResume(t *testing.T) {
 	require.NoError(t, os.WriteFile(stage.statePath(), marked, 0o644))
 
 	lost := bytes.Clone(keys)
-	clear(lost[3*KeyRecordSize+36:])
-	clear(lost[2*KeyRecordSize+36 : 3*KeyRecordSize])
+	clear(lost[3*KeyRecordSize+40:])
+	clear(lost[2*KeyRecordSize+40 : 3*KeyRecordSize])
 	require.NoError(t, os.WriteFile(stage.keyPath(), lost, 0o644))
 
 	stage.min, stage.max = 0, 5
@@ -220,9 +220,9 @@ func TestVRFStageResume(t *testing.T) {
 
 	t.Run("a state with a root is kept", func(t *testing.T) {
 		assert.Equal(t, marked[testStateSize:2*testStateSize], statesAfter[testStateSize:2*testStateSize])
-		assert.Equal(t, marked[testStateSize], keysAfter[KeyRecordSize+36])
-		assert.Equal(t, marked[testStateSize:testStateSize+36], keysAfter[KeyRecordSize+36:2*KeyRecordSize])
-		assert.NotEqual(t, keys[KeyRecordSize+36:2*KeyRecordSize], keysAfter[KeyRecordSize+36:2*KeyRecordSize])
+		assert.Equal(t, marked[testStateSize], keysAfter[KeyRecordSize+40])
+		assert.Equal(t, marked[testStateSize:testStateSize+40], keysAfter[KeyRecordSize+40:2*KeyRecordSize])
+		assert.NotEqual(t, keys[KeyRecordSize+40:2*KeyRecordSize], keysAfter[KeyRecordSize+40:2*KeyRecordSize])
 	})
 
 	t.Run("a state without a root is hashed again", func(t *testing.T) {
@@ -240,7 +240,7 @@ func TestVRFStageResume(t *testing.T) {
 			want := accountKey(t, account, testSlots)
 
 			assert.Equal(t, stateRecord(want), statesAfter[account*testStateSize:(account+1)*testStateSize])
-			assert.Equal(t, want.Root[:], keysAfter[account*KeyRecordSize+36:(account+1)*KeyRecordSize])
+			assert.Equal(t, want.Root[:], keysAfter[account*KeyRecordSize+40:(account+1)*KeyRecordSize])
 		}
 	})
 
@@ -346,7 +346,7 @@ func TestVRFStageSlots(t *testing.T) {
 			require.NoError(t, err)
 
 			keys, states := stage.files(t)
-			size := 36 + vrf.CacheSize(slots)
+			size := 40 + vrf.CacheSize(slots)
 
 			require.Len(t, states, 2*size)
 
@@ -354,7 +354,7 @@ func TestVRFStageSlots(t *testing.T) {
 				want := accountKey(t, account, slots)
 
 				assert.Equal(t, stateRecord(want), states[int(account)*size:int(account+1)*size])
-				assert.Equal(t, want.Root[:], keys[account*KeyRecordSize+36:(account+1)*KeyRecordSize])
+				assert.Equal(t, want.Root[:], keys[account*KeyRecordSize+40:(account+1)*KeyRecordSize])
 			}
 		})
 	}
@@ -392,12 +392,12 @@ func TestVRFStageHasherError(t *testing.T) {
 		}{
 			{"zero root", vrf.Key{Cache: good.Cache},
 				"the VRF key of account 0 has a zero root on fixed"},
-			{"short cache", vrf.Key{Root: good.Root, Cache: good.Cache[:len(good.Cache)-36]},
-				"the VRF cache of account 0 has 548 bytes on fixed, want 584"},
+			{"short cache", vrf.Key{Root: good.Root, Cache: good.Cache[:len(good.Cache)-40]},
+				"the VRF cache of account 0 has 608 bytes on fixed, want 648"},
 			{"long cache", vrf.Key{Root: good.Root, Cache: append(bytes.Clone(good.Cache), 0)},
-				"the VRF cache of account 0 has 585 bytes on fixed, want 584"},
+				"the VRF cache of account 0 has 649 bytes on fixed, want 648"},
 			{"no cache", vrf.Key{Root: good.Root},
-				"the VRF cache of account 0 has 0 bytes on fixed, want 584"},
+				"the VRF cache of account 0 has 0 bytes on fixed, want 648"},
 		}
 
 		for _, tt := range tests {
@@ -442,7 +442,7 @@ func TestVRFStageHasherError(t *testing.T) {
 
 		defer keys.Close()
 
-		states, err := openRecordFile(filepath.Join(dir, "states.vrf"), testStateSize-36)
+		states, err := openRecordFile(filepath.Join(dir, "states.vrf"), testStateSize-40)
 		require.NoError(t, err)
 
 		defer states.Close()
@@ -460,7 +460,7 @@ func TestVRFStageHasherError(t *testing.T) {
 		}
 
 		require.ErrorContains(t, stage.run(ctx),
-			fmt.Sprintf("584 bytes at offset 36 do not fit a record of %d bytes", testStateSize-36))
+			fmt.Sprintf("648 bytes at offset 40 do not fit a record of %d bytes", testStateSize-40))
 
 		record, err := keys.Read(0)
 		require.NoError(t, err)
@@ -468,7 +468,7 @@ func TestVRFStageHasherError(t *testing.T) {
 
 		state, err := states.Read(0)
 		require.NoError(t, err)
-		assert.Equal(t, make([]byte, testStateSize-36), state)
+		assert.Equal(t, make([]byte, testStateSize-40), state)
 	})
 
 	t.Run("an account that cannot be derived", func(t *testing.T) {

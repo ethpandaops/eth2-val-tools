@@ -87,16 +87,19 @@ func TestPQRegistrationCommand(t *testing.T) {
 		vrfData := unhex(t, entry.VRFData)
 		signature := unhex(t, entry.Signature)
 
-		assert.Equal(t, record[:36], pubkey)
-		assert.Equal(t, record[36:72], vrfData)
+		assert.Equal(t, record[:40], pubkey)
+		assert.Equal(t, record[40:80], vrfData)
 		assert.Equal(t, append(pubkey, vrfData...), unhex(t, entry.PQData))
 		require.Len(t, signature, xmss.SignatureSize)
 
+		assert.EqualValues(t, 0, entry.LeafIndex)
+
 		calldata := unhex(t, entry.Calldata)
-		require.Len(t, calldata, 2014)
+		require.Len(t, calldata, 2392)
 		assert.Equal(t, blsKey.Pubkey[:], calldata[:48])
-		assert.Equal(t, unhex(t, entry.PQData), calldata[48:120])
-		assert.Equal(t, signature, calldata[120:])
+		assert.Equal(t, unhex(t, entry.PQData), calldata[48:128])
+		assert.Equal(t, []byte{0, 0, 0, 0}, calldata[128:132])
+		assert.Equal(t, signature[4:], calldata[132:])
 
 		message := registration.Message(testChainID, blsKey.Pubkey, [xmss.PublicKeySize]byte(pubkey))
 		require.NoError(t, xmss.Verify(
@@ -123,6 +126,17 @@ func TestPQRegistrationCommand(t *testing.T) {
 		entry := parseRegistrations(t, stdout)[0]
 		assert.Equal(t, entries[0].BLSPubkey, entry.BLSPubkey, "the BLS keys have no chain level")
 		assert.NotEqual(t, entries[0].XMSSPubkey, entry.XMSSPubkey)
+	})
+
+	t.Run("leaves from 1 on", func(t *testing.T) {
+		stdout, stderr, code := runCLI(t.Context(),
+			pqRegistrationArgs("--source-max", "1", "--xmss-leaves", "1:15")...)
+		require.Equal(t, 0, code, stderr)
+
+		entry := parseRegistrations(t, stdout)[0]
+		assert.EqualValues(t, 1, entry.LeafIndex, "the proof is signed at the first leaf")
+		assert.Equal(t, []byte{0, 0, 0, 1}, unhex(t, entry.Calldata)[128:132])
+		assert.Equal(t, []byte{1, 0, 0, 0}, unhex(t, entry.Signature)[:4])
 	})
 
 	t.Run("bls mnemonic", func(t *testing.T) {
@@ -157,7 +171,7 @@ func TestPQRegistrationCommand(t *testing.T) {
 		assert.Equal(t, erc8517.AccountPath(testChainID, erc8517.RoleBuilder, 3), entry.Path)
 		assert.Empty(t, entry.VRFData)
 		assert.Equal(t, entry.XMSSPubkey, entry.PQData)
-		assert.Len(t, unhex(t, entry.Calldata), 1978)
+		assert.Len(t, unhex(t, entry.Calldata), 2352)
 		assert.NotContains(t, stdout, "vrf_data")
 	})
 
@@ -216,7 +230,7 @@ func TestPQRegistrationCommandKeysLoc(t *testing.T) {
 
 		entry := parseRegistrations(t, stdout)[0]
 		assert.Empty(t, entry.VRFData)
-		assert.Len(t, unhex(t, entry.Calldata), 1978)
+		assert.Len(t, unhex(t, entry.Calldata), 2352)
 	})
 
 	// Keys without VRF keys, and keys without tree caches.
@@ -369,12 +383,6 @@ func TestPQRegistrationCommandErrors(t *testing.T) {
 			name:   "no worker",
 			args:   pqRegistrationArgs("--source-max", "1", "--max-parallel", "0"),
 			stderr: "invalid max-parallel 0",
-		},
-		{
-			name: "leaves without leaf 0",
-			args: pqRegistrationArgs("--source-max", "1", "--xmss-leaves", "1:15"),
-			stderr: "the proof of possession is signed at leaf 0, which the leaves 1:15 of the " +
-				"keys do not contain",
 		},
 		{
 			name: "validators without slots",

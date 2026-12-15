@@ -35,18 +35,18 @@ const (
 	testAccountSeed = "78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1"
 	testXMSSSeed    = "aa81fb7ad2abaadad451a643181480e0c96b3edbfd71a09aea5fe5032072227e"
 	testVRFSeed     = "e5048c4e07939596458c5b78ce63143c8ba44d228254ab5d8e8325349d740b42"
-	testPubkey      = "eda7887e252e0ac24496efa34f3c18c114bbfc26aaa7f6f59ae068728855cde9f690a569"
+	testPubkey      = "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06"
 	testPath        = "m/5326/3600/1/0/0"
 
 	testFingerprint = "7f975911eaca7091"
 
 	// The sizes of the records of keys over testLeaves and testSlots: a tree cache of
 	// one node, and a VRF root with a cache of 16 nodes.
-	testCacheSize = 8 + 18
-	testStateSize = 36 + 8 + 16*36
+	testCacheSize = 8 + 20
+	testStateSize = 40 + 8 + 16*40
 
 	// testParams is the parameters file of keys over testLeaves and testSlots.
-	testParams = `{"xmss_leaves":"0:15","vrf_slots":"0:255"}` + "\n"
+	testParams = `{"leanvm":"0.24","xmss_leaves":"0:15","vrf_slots":"0:255"}` + "\n"
 )
 
 // The ranges the keys of the tests are built over: small ones, built in no time.
@@ -343,17 +343,17 @@ func TestConfigValidate(t *testing.T) {
 
 func TestConfigParams(t *testing.T) {
 	cfg := validConfig("out")
-	assert.Equal(t, Params{XMSSLeaves: "0:15", VRFSlots: "0:255"}, cfg.params())
+	assert.Equal(t, Params{LeanVM: LeanVM, XMSSLeaves: "0:15", VRFSlots: "0:255"}, cfg.params())
 
 	cfg.Leaves, cfg.VRFSlots = pq.FullRange, pq.FullRange
-	assert.Equal(t, Params{XMSSLeaves: "full", VRFSlots: "full"}, cfg.params())
+	assert.Equal(t, Params{LeanVM: LeanVM, XMSSLeaves: "full", VRFSlots: "full"}, cfg.params())
 
 	// Accounts without a VRF key have no slots.
 	cfg.VRF = false
-	assert.Equal(t, Params{XMSSLeaves: "full"}, cfg.params())
+	assert.Equal(t, Params{LeanVM: LeanVM, XMSSLeaves: "full"}, cfg.params())
 
 	cfg.VRF, cfg.Role = true, erc8517.RoleBuilder
-	assert.Equal(t, Params{XMSSLeaves: "full"}, cfg.params())
+	assert.Equal(t, Params{LeanVM: LeanVM, XMSSLeaves: "full"}, cfg.params())
 }
 
 func TestConfigWithDefaultsCopiesTheSeed(t *testing.T) {
@@ -469,9 +469,9 @@ func TestGenerateKeys(t *testing.T) {
 
 	t.Run("key file", func(t *testing.T) {
 		require.Len(t, keys, 2*KeyRecordSize)
-		assert.Equal(t, testPubkey, hex.EncodeToString(keys[:36]))
-		assert.NotEqual(t, make([]byte, 36), keys[72:108])
-		assert.NotEqual(t, keys[:36], keys[72:108])
+		assert.Equal(t, testPubkey, hex.EncodeToString(keys[:40]))
+		assert.NotEqual(t, make([]byte, 40), keys[80:120])
+		assert.NotEqual(t, keys[:40], keys[80:120])
 	})
 
 	t.Run("VRF states", func(t *testing.T) {
@@ -480,19 +480,19 @@ func TestGenerateKeys(t *testing.T) {
 		want, err := vrf.ComputeKey(ctx, mustHex32(t, testVRFSeed), testSlots)
 		require.NoError(t, err)
 
-		assert.Equal(t, want.Root[:], keys[36:72])
-		assert.Equal(t, want.Root[:], states[:36])
-		assert.Equal(t, want.Cache, states[36:testStateSize])
+		assert.Equal(t, want.Root[:], keys[40:80])
+		assert.Equal(t, want.Root[:], states[:40])
+		assert.Equal(t, want.Cache, states[40:testStateSize])
 
-		assert.Equal(t, keys[108:144], states[testStateSize:testStateSize+36])
-		assert.NotEqual(t, make([]byte, 36), keys[108:144])
+		assert.Equal(t, keys[120:160], states[testStateSize:testStateSize+40])
+		assert.NotEqual(t, make([]byte, 40), keys[120:160])
 	})
 
 	t.Run("tree caches", func(t *testing.T) {
 		require.Equal(t, testCacheSize, xmss.CacheSize(testLeaves))
 		require.Len(t, caches, 2*testCacheSize)
 		require.NoError(t, xmss.VerifyCache(
-			mustHex32(t, testXMSSSeed), [36]byte(keys[:36]), caches[:testCacheSize]))
+			mustHex32(t, testXMSSSeed), [40]byte(keys[:40]), caches[:testCacheSize]))
 	})
 
 	t.Run("keystore", func(t *testing.T) {
@@ -513,7 +513,7 @@ func TestGenerateKeys(t *testing.T) {
 			assert.Len(t, entries, 2, dir)
 		}
 
-		assert.FileExists(t, filepath.Join(out, "keys", "0x"+hex.EncodeToString(keys[72:108]),
+		assert.FileExists(t, filepath.Join(out, "keys", "0x"+hex.EncodeToString(keys[80:120]),
 			"voting-keystore.json"))
 	})
 
@@ -542,9 +542,9 @@ func TestGenerateKeys(t *testing.T) {
 		// logged before the first VRF key.
 		require.Len(t, entries, 3)
 		assert.Equal(t, "leanXMSS public key 2/2", entries[0].Message)
-		assert.Regexp(t, `^VRF key of account 0: root 0x`+hex.EncodeToString(keys[36:72])+
+		assert.Regexp(t, `^VRF key of account 0: root 0x`+hex.EncodeToString(keys[40:80])+
 			`, [0-9.]+m?s per key, at most [0-9hm]+s left for 1 accounts$`, entries[1].Message)
-		assert.Regexp(t, `^VRF key of account 1: root 0x`+hex.EncodeToString(keys[108:144])+
+		assert.Regexp(t, `^VRF key of account 1: root 0x`+hex.EncodeToString(keys[120:160])+
 			`, [0-9.]+m?s per key, at most 0s left for 0 accounts$`, entries[2].Message)
 	})
 
@@ -575,19 +575,19 @@ func TestGenerateKeys(t *testing.T) {
 		statesAfter := readFile(t, base+".vrf")
 
 		require.Len(t, keysAfter, 3*KeyRecordSize)
-		assert.Equal(t, marked[testStateSize], keysAfter[72+36])
-		assert.Equal(t, marked[testStateSize:testStateSize+36], keysAfter[108:144])
-		assert.Equal(t, keys[:108], keysAfter[:108])
+		assert.Equal(t, marked[testStateSize], keysAfter[80+40])
+		assert.Equal(t, marked[testStateSize:testStateSize+40], keysAfter[120:160])
+		assert.Equal(t, keys[:120], keysAfter[:120])
 
 		require.Len(t, statesAfter, 3*testStateSize)
 		assert.Equal(t, marked, statesAfter[:2*testStateSize])
-		assert.Equal(t, keysAfter[180:216], statesAfter[2*testStateSize:2*testStateSize+36])
-		assert.NotEqual(t, make([]byte, 72), keysAfter[144:216])
+		assert.Equal(t, keysAfter[200:240], statesAfter[2*testStateSize:2*testStateSize+40])
+		assert.NotEqual(t, make([]byte, 80), keysAfter[160:240])
 
 		// The keystores and the passwords of the first run are kept.
 		assert.Equal(t, keystoreJSON, readFile(t, keystorePath))
 		assert.Equal(t, password, readFile(t, secretPath))
-		assert.FileExists(t, filepath.Join(out, "keys", "0x"+hex.EncodeToString(keysAfter[144:180]),
+		assert.FileExists(t, filepath.Join(out, "keys", "0x"+hex.EncodeToString(keysAfter[160:200]),
 			"voting-keystore.json"))
 
 		cachesAfter := readFile(t, base+".xmss")
@@ -600,7 +600,7 @@ func TestGenerateKeys(t *testing.T) {
 		assert.Equal(t, []string{"leanXMSS public key 3/3"}, messages(hook, "leanXMSS"))
 		assert.Len(t, messages(hook, "VRF key of account"), 1)
 		assert.Len(t, messages(hook, "VRF key of account 2: root 0x"+
-			hex.EncodeToString(keysAfter[180:216])), 1)
+			hex.EncodeToString(keysAfter[200:240])), 1)
 	})
 
 	t.Run("other ranges", func(t *testing.T) {
@@ -643,7 +643,7 @@ func TestGenerateKeys(t *testing.T) {
 
 			res, err := gen.Run(ctx)
 			require.EqualError(t, err, oldBase+ext+" is there without "+oldBase+".json: its keys "+
-				"are not those of leanVM 0.23, written by an earlier version of this tool, "+
+				"are not those of leanVM 0.24, written by an earlier version of this tool, "+
 				"use another output directory")
 			assert.Nil(t, res)
 
@@ -651,6 +651,29 @@ func TestGenerateKeys(t *testing.T) {
 			assert.Len(t, readFile(t, oldBase+ext), 4096)
 			assert.NoDirExists(t, filepath.Join(old, "keys"))
 		}
+	})
+
+	t.Run("files of leanVM 0.23", func(t *testing.T) {
+		// The parameters file of leanVM 0.23 names no release: its keys are not
+		// completed.
+		old := t.TempDir()
+		oldBase := filepath.Join(old, testFingerprint+"-1-validator")
+		oldParams := `{"xmss_leaves":"0:15","vrf_slots":"0:255"}` + "\n"
+
+		require.NoError(t, os.WriteFile(oldBase+".json", []byte(oldParams), 0o644))
+		require.NoError(t, os.WriteFile(oldBase+".bin", make([]byte, 4096), 0o644))
+
+		gen, err := New(log, validConfig(old), nil, nil)
+		require.NoError(t, err)
+
+		res, err := gen.Run(ctx)
+		require.EqualError(t, err, oldBase+".json is of keys of leanVM 0.23, which are not those "+
+			"of leanVM 0.24: make the keys again in another output directory")
+		assert.Nil(t, res)
+
+		assert.Equal(t, oldParams, string(readFile(t, oldBase+".json")))
+		assert.Len(t, readFile(t, oldBase+".bin"), 4096)
+		assert.NoDirExists(t, filepath.Join(old, "keys"))
 	})
 
 	t.Run("builders", func(t *testing.T) {
@@ -680,14 +703,14 @@ func TestGenerateKeys(t *testing.T) {
 
 		builderKeys := readFile(t, builderBase+".bin")
 		require.Len(t, builderKeys, KeyRecordSize)
-		assert.Equal(t, make([]byte, 36), builderKeys[36:])
-		assert.NotEqual(t, make([]byte, 36), builderKeys[:36])
-		assert.NotEqual(t, keys[:36], builderKeys[:36])
+		assert.Equal(t, make([]byte, 40), builderKeys[40:])
+		assert.NotEqual(t, make([]byte, 40), builderKeys[:40])
+		assert.NotEqual(t, keys[:40], builderKeys[:40])
 
 		// The parameters of builders have no slots.
-		assert.Equal(t, `{"xmss_leaves":"0:15"}`+"\n", string(readFile(t, builderBase+".json")))
+		assert.Equal(t, `{"leanvm":"0.24","xmss_leaves":"0:15"}`+"\n", string(readFile(t, builderBase+".json")))
 
-		assert.NoDirExists(t, filepath.Join(out, "keys", "0x"+hex.EncodeToString(builderKeys[:36])))
+		assert.NoDirExists(t, filepath.Join(out, "keys", "0x"+hex.EncodeToString(builderKeys[:40])))
 		assert.Equal(t, []string{"leanXMSS public key 1/1"}, messages(hook, ""))
 	})
 }
@@ -749,9 +772,9 @@ func TestGenerateKeysWithGPU(t *testing.T) {
 		for account := 1; account < 4; account++ {
 			record := cpuKeys[account*KeyRecordSize : (account+1)*KeyRecordSize]
 
-			assert.NotEqual(t, make([]byte, 36), record[:36], "public key of account %d", account)
-			assert.NotEqual(t, make([]byte, 36), record[36:], "vrf root of account %d", account)
-			assert.Equal(t, record[36:], cpuStates[account*testStateSize:account*testStateSize+36])
+			assert.NotEqual(t, make([]byte, 40), record[:40], "public key of account %d", account)
+			assert.NotEqual(t, make([]byte, 40), record[40:], "vrf root of account %d", account)
+			assert.Equal(t, record[40:], cpuStates[account*testStateSize:account*testStateSize+40])
 		}
 
 		// No keystores and no tree caches were asked for.
@@ -785,8 +808,8 @@ func TestGenerateKeysWithGPU(t *testing.T) {
 		require.Len(t, gpuKeys, 4*KeyRecordSize)
 		assert.Equal(t, cpuKeys, gpuKeys)
 		assert.Equal(t, cpuStates, gpuStates)
-		assert.NotEqual(t, make([]byte, 36), gpuKeys[72:108])
-		assert.NotEqual(t, make([]byte, 36), gpuKeys[108:144])
+		assert.NotEqual(t, make([]byte, 40), gpuKeys[80:120])
+		assert.NotEqual(t, make([]byte, 40), gpuKeys[120:160])
 
 		// The generator closes none of the hashers: a closed one hashes no key.
 		for _, hasher := range hashers {
@@ -819,7 +842,7 @@ func TestGenerateKeysWithGPU(t *testing.T) {
 		require.Len(t, states, 2*testStateSize)
 		assert.Equal(t, cpuStates[:2*testStateSize], states)
 		require.GreaterOrEqual(t, len(keys), 2*KeyRecordSize)
-		assert.Equal(t, cpuKeys[108:144], keys[108:144])
+		assert.Equal(t, cpuKeys[120:160], keys[120:160])
 
 		// The device hashed while the keys were built, so the run stopped long before
 		// the last of the three keys, built one at a time, was started.

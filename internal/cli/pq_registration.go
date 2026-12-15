@@ -43,6 +43,7 @@ type pqRegistrationOutput struct {
 	XMSSPubkey string `json:"xmss_pubkey"`
 	VRFData    string `json:"vrf_data,omitempty"`
 	PQData     string `json:"pq_data"`
+	LeafIndex  uint32 `json:"leaf_index"`
 	Signature  string `json:"signature"`
 	Calldata   string `json:"calldata"`
 }
@@ -73,7 +74,8 @@ func newPQRegistrationCmd(log logrus.FieldLogger) *cobra.Command {
 		"Mnemonic of the BLS keys the registrations are for, account by account. "+
 			"Defaults to --mnemonic without its passphrase. A post-quantum key must only "+
 			"ever be registered for one BLS key: its proof of possession is signed at "+
-			"leaf 0, and two proofs for two BLS keys reveal the post-quantum key.")
+			"the first leaf of its range, and two proofs for two BLS keys reveal the "+
+			"post-quantum key.")
 	flags.Uint64Var(&opts.chainID, "chain-id", 0,
 		"EIP-155 chain ID of the network: the chain level of the ERC-8517 paths, and the "+
 			"chain the proofs of possession are bound to.")
@@ -85,8 +87,8 @@ func newPQRegistrationCmd(log logrus.FieldLogger) *cobra.Command {
 			"loaded from it instead of built again, over the ranges they were built over: "+
 			"the way to register keys over large ranges.")
 	flags.StringVar(&opts.xmssLeaves, xmssLeavesFlag, "",
-		xmssLeavesUsage+" The proof of possession is signed at leaf 0, which the range "+
-			"contains. Not needed with --"+keysLocFlag+".")
+		xmssLeavesUsage+" The proof of possession is signed at the first leaf of the "+
+			"range. Not needed with --"+keysLocFlag+".")
 	flags.StringVar(&opts.vrfSlots, vrfSlotsFlag, "",
 		vrfSlotsUsage+" Not needed with --"+keysLocFlag+".")
 	registerMaxParallel(flags, &opts.maxParallel)
@@ -204,7 +206,7 @@ func runPQRegistration(
 
 	if opts.blsMnemonic != "" {
 		// The tool keeps no record of what a key has signed.
-		log.Warn("the proofs of possession are signed at leaf 0 of the post-quantum keys: " +
+		log.Warn("the proofs of possession are signed at the first leaf of the post-quantum keys: " +
 			"a key that has signed a proof for another BLS key is revealed by a second one, " +
 			"never register one post-quantum key for two BLS keys")
 	}
@@ -225,11 +227,6 @@ func runPQRegistration(
 
 	if keys.leaves, keys.slots, err = opts.ranges(cmd, role, keys.stored); err != nil {
 		return err
-	}
-
-	if !keys.leaves.Contains(registration.ProofLeaf) {
-		return fmt.Errorf("the proof of possession is signed at leaf %d, which the leaves %s of "+
-			"the keys do not contain", registration.ProofLeaf, keys.leaves)
 	}
 
 	if keys.stored == nil && keys.leaves.Full() {
@@ -302,6 +299,7 @@ func (o *pqRegistrationOptions) request(
 		BLSPubkey:  hexPrefix + hex.EncodeToString(request.BLSPubkey[:]),
 		XMSSPubkey: hexPrefix + hex.EncodeToString(request.PQData[:xmss.PublicKeySize]),
 		PQData:     hexPrefix + hex.EncodeToString(request.PQData),
+		LeafIndex:  request.LeafIndex,
 		Signature:  hexPrefix + hex.EncodeToString(request.Signature[:]),
 		Calldata:   hexPrefix + hex.EncodeToString(request.Calldata()),
 	}

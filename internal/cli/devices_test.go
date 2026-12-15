@@ -195,7 +195,7 @@ func TestDevicesSelftest(t *testing.T) {
 		// What the device hasher says when a node is not the one the CPU hashes.
 		assert.Regexp(t,
 			`^cuda:1    Ref                       error: gpu hashed node 0 at height 11 to `+
-				`[0-9a-f]{72}, cpu to [0-9a-f]{72}$`, lines[1])
+				`[0-9a-f]{80}, cpu to [0-9a-f]{80}$`, lines[1])
 		assert.Equal(t, "opencl:0  Reference CL    8192 MiB  ok", lines[2])
 		assert.Equal(t, "no metal gpu: no metal here", lines[3])
 
