@@ -273,18 +273,18 @@ eth2-val-tools pq-seeds --mnemonic="$(eth2-val-tools mnemonic)" --chain-id=56004
 
 Generates everything a post-quantum network needs for a range of accounts of a mnemonic, with the seeds of [ERC-8517](https://github.com/ethereum/ERCs/blob/master/ERCS/erc-8517.md). Needs a build with cgo.
 
-The keys are those of [leanVM](https://github.com/leanEthereum/leanVM) `0.23.0-beta.3`: a leanXMSS key is one tree over `2^32` leaves with a 36-byte public key, a VRF key a tree over `2^32` slots with a 36-byte root. Files of an earlier leanVM, with 32-byte keys, are not compatible.
+The keys are those of [leanVM](https://github.com/leanEthereum/leanVM) `0.24.0-beta.1`, leanXMSS and leanVRF at 160 bits: a leanXMSS key is one tree over `2^32` leaves with a 40-byte public key, a VRF key a tree over `2^32` slots with a 40-byte root. The files of an earlier leanVM are not compatible: `0.23` had 36-byte keys and roots, `0.19` 32-byte ones.
 
 #### Ranges
 
 A key is built over a range: `--xmss-leaves` is the range of leaves a leanXMSS key signs at, `--vrf-slots` the range of slots a VRF key proves. Both are `first:last`, both ends included, or `full`.
 
-- `full`, all `2^32` leaves or slots, is the key of the specification. A full leanXMSS key takes minutes per account on a fast GPU and hours on a slow one; without a GPU it takes more than a day on one core, in one call of leanVM that can be neither stopped nor continued. Its tree cache is 72 MiB. A full VRF key takes seconds per account on a GPU and minutes on a CPU.
+- `full`, all `2^32` leaves or slots, is the key of the specification. A full leanXMSS key takes minutes per account on a fast GPU and hours on a slow one; without a GPU it takes more than a day on one core, in one call of leanVM that can be neither stopped nor continued. Its tree cache is 80 MiB. A full VRF key takes seconds per account on a GPU and minutes on a CPU.
 - A key **pruned** to a smaller range is built in a time proportional to the range and is only usable at the leaves or slots of the range. It is **another key** than the full one and than the key of any other range: its public key or VRF root differs. This is what testnets use.
 
 So the ranges are parameters of the network, like the chain ID: every tool and every client has to use the same ones, and the genesis holds the public keys and roots of exactly these ranges. Neither flag has a default. `--vrf-slots` is not needed for builders and with `--vrf=false`.
 
-The ranges of a run are written to `<name>.json` next to the key files. A run into a directory that holds keys over other ranges fails, and so does a run into a directory with key files of an earlier version of the tool, which have no `<name>.json`: use another `--out-loc`.
+The release of leanVM and the ranges of a run are written to `<name>.json` next to the key files. A run into a directory that holds keys over other ranges fails, and so does a run into a directory with keys of another leanVM: those of `0.23`, whose `<name>.json` names no release, and those of an earlier version of the tool, which have no `<name>.json`. Use another `--out-loc`. `pq-registration --keys-loc` refuses them too.
 
 A run that is stopped can be started again with the same `--out-loc` and the same ranges: finished leanXMSS keys, VRF keys and keystores are kept. A leanXMSS key of more than 4096 nodes (`2^22` leaves) that a GPU was hashing when the run stopped is continued where it stopped: the nodes of its tree cache are written to `<name>.xmss` as they are hashed, 4096 at a time, which needs `--xmss-cache`. Each such run of nodes is committed to storage and then named, with its hash, in a journal next to the tree caches, `<name>.xmss.<account>.part`, and only the runs the journal names are taken from the cache: a write that a crash tore is hashed again. The journal is removed when the key is done. A VRF key, and a leanXMSS key that leanVM was building, is made again from the start. `--vrf=false` skips the VRF keys. Builders have no VRF key.
 
@@ -326,18 +326,18 @@ eth2-val-tools pq-keys --mnemonic="$(eth2-val-tools mnemonic)" --chain-id=560048
 
 Written to `--out-loc`, with `<name>` being `<mnemonic fingerprint>-<chain_id>-<role>` and the fingerprint the first 8 bytes of `sha256("leanxmss-erc8517-keys" | BIP-39 seed)` in hex:
 
-- `keys/0x<pubkey>/voting-keystore.json`: the [ERC-8519](https://github.com/ethereum/ERCs/blob/master/ERCS/erc-8519.md) keystore of the account seed, and `secrets/0x<pubkey>`: its password, with mode `0600`. The keystore names the 36-byte public key, but not the range of leaves it is the key of.
-- `<name>.json`: the ranges of the keys, `{"xmss_leaves":"0:65535","vrf_slots":"0:1048575"}`, as the flags take them. `vrf_slots` is left out for accounts without a VRF key.
-- `<name>.bin`: 72 bytes per account, at offset `72 * account`: the 36-byte leanXMSS public key, then the 36-byte VRF root (zero for builders).
-- `<name>.vrf`, validators only: one record per account: the 36-byte VRF root, then the cache of the VRF key as leanVM's `VrfKey.CacheBytes` returns it. A validator client loads the key from its VRF seed, the root and the cache (`VrfKeyFromCacheBytes`) instead of hashing the slots.
+- `keys/0x<pubkey>/voting-keystore.json`: the [ERC-8519](https://github.com/ethereum/ERCs/blob/master/ERCS/erc-8519.md) keystore of the account seed, and `secrets/0x<pubkey>`: its password, with mode `0600`. The keystore names the 40-byte public key, but not the range of leaves it is the key of.
+- `<name>.json`: the release of leanVM and the ranges of the keys, `{"leanvm":"0.24","xmss_leaves":"0:65535","vrf_slots":"0:1048575"}`, as the flags take them. `vrf_slots` is left out for accounts without a VRF key.
+- `<name>.bin`: 80 bytes per account, at offset `80 * account`: the 40-byte leanXMSS public key, then the 40-byte VRF root (zero for builders).
+- `<name>.vrf`, validators only: one record per account: the 40-byte VRF root, then the cache of the VRF key as leanVM's `VrfKey.CacheBytes` returns it. A validator client loads the key from its VRF seed, the root and the cache (`VrfKeyFromCacheBytes`) instead of hashing the slots.
 - `<name>.xmss`: one record per account: the tree cache of the leanXMSS key as leanVM's `XmssSecretKey.CacheBytes` returns it. A validator client loads the key from its leanXMSS seed, the public key and the cache (`XmssSecretKeyFromCacheBytes`) instead of building the tree.
 
 Both caches start with the range of the key, the first and the last index as 4 little-endian bytes each, and hold no secret. Their size depends on the range alone:
 
 | | Record | `0:65535` | `0:1048575` | `full` |
 | --- | --- | --- | --- | --- |
-| `<name>.xmss` | `8 + 18 * n` bytes, `n` the nodes of level 10 of the tree above the range: `last / 1024 - first / 1024 + 1` | 1160 bytes | 18440 bytes | 72 MiB |
-| `<name>.vrf` | `36 + 8 + 36 * n` bytes, `n` the nodes of the layer at height `h` above the range, `h` half the bits of the number of slots, rounded up: `last / 2^h - first / 2^h + 1` | 9260 bytes | 36908 bytes | 2.25 MiB |
+| `<name>.xmss` | `8 + 20 * n` bytes, `n` the nodes of level 10 of the tree above the range: `last / 1024 - first / 1024 + 1` | 1288 bytes | 20488 bytes | 80 MiB |
+| `<name>.vrf` | `40 + 8 + 40 * n` bytes, `n` the nodes of the layer at height `h` above the range, `h` half the bits of the number of slots, rounded up: `last / 2^h - first / 2^h + 1` | 10288 bytes | 41008 bytes | 2.5 MiB |
 
 The record files are indexed by account number, not by position in the range of accounts: a run over accounts `[1000, 1010)` writes at the offsets of accounts 1000 to 1009, and the file is sparse below them.
 
@@ -372,9 +372,9 @@ Keys over a small range are hashed on the CPU even with a GPU. A GPU hashes whol
 
 Creates the requests of [EIP-8483](https://eips.ethereum.org/EIPS/eip-8483), with which a validator or a builder registers its post-quantum material at the registration contracts. Needs a build with cgo.
 
-For every account it signs the proof of possession the contract checks with the leanXMSS key of the account: a leanXMSS signature at leaf 0 of `keccak256(domain | uint256(chain_id) | bls_pubkey | xmss_pubkey) | 0x00000000`, with `domain = keccak256("leanXMSS registration proof of possession v1")`. The BLS public key is the signing key of the same account index of `--bls-mnemonic`, as [`pubkeys`](#pubkeys) lists it.
+For every account it signs the proof of possession the contract checks with the leanXMSS key of the account: a leanXMSS signature at the first leaf of the range of the key of `keccak256(domain | uint256(chain_id) | bls_pubkey | xmss_pubkey) | 0^8`, with `domain = keccak256("leanXMSS registration proof of possession v1")`. The contract takes a proof at any leaf. The BLS public key is the signing key of the same account index of `--bls-mnemonic`, as [`pubkeys`](#pubkeys) lists it.
 
-Leaf 0 signs the proof of possession and nothing else: a leaf that signs two different messages reveals the key. The same account on the same chain with the same BLS key always gives the same request, which is the same signature. A request for another BLS key is another message at leaf 0: **never register one post-quantum key for two BLS keys.** The tool keeps no record of what a key has signed, and warns when `--bls-mnemonic` is given.
+The first leaf signs the proof of possession and nothing else: a leaf that signs two different messages reveals the key. The same account on the same chain with the same BLS key always gives the same request, which is the same signature. A request for another BLS key is another message at that leaf: **never register one post-quantum key for two BLS keys.** The tool keeps no record of what a key has signed, and warns when `--bls-mnemonic` is given.
 
 The keys come from one of two places:
 
@@ -389,7 +389,7 @@ Usage:
 
 Flags:
       --as-json-list          If the json datas should be wrapped with brackets and separated with commas, like a json list.
-      --bls-mnemonic string   Mnemonic of the BLS keys the registrations are for, account by account. Defaults to --mnemonic without its passphrase.
+      --bls-mnemonic string   Mnemonic of the BLS keys the registrations are for, account by account. Defaults to --mnemonic without its passphrase. A post-quantum key must only ever be registered for one BLS key: its proof of possession is signed at the first leaf of its range, and two proofs for two BLS keys reveal the post-quantum key.
       --chain-id uint         EIP-155 chain ID of the network: the chain level of the ERC-8517 paths, and the chain the proofs of possession are bound to.
   -h, --help                  help for pq-registration
       --keys-loc string       Path of the output of pq-keys (its --out-loc) for these accounts. The keys are loaded from it instead of built again, over the ranges they were built over: the way to register keys over large ranges.
@@ -400,10 +400,12 @@ Flags:
       --source-max uint       Maximum account index in HD path range (excl.)
       --source-min uint       Minimum account index in HD path range (incl.)
       --vrf-slots string      Slots the VRF keys of validators are built over: first:last, both included, or full. The VRF root of an account depends on the range: use the range of the network. full is the key of the specification and hashes 2^32 slots per account. Not needed with --keys-loc.
-      --xmss-leaves string    Leaves the leanXMSS keys are built over: first:last, both included, or full. The public key of an account depends on the range: use the range of the network. full is the key of the specification: minutes per account on a fast GPU, more than a day per account without one. The proof of possession is signed at leaf 0, which the range contains. Not needed with --keys-loc.
+      --xmss-leaves string    Leaves the leanXMSS keys are built over: first:last, both included, or full. The public key of an account depends on the range: use the range of the network. full is the key of the specification: minutes per account on a fast GPU, more than a day per account without one. The proof of possession is signed at the first leaf of the range. Not needed with --keys-loc.
 ```
 
-One JSON object per account is printed: `account`, `path`, `bls_pubkey`, `xmss_pubkey`, `vrf_data` (validators), `pq_data` (the 36-byte public key, then for a validator the 36-byte VRF root), `signature` and `calldata`, which is `bls_pubkey | pq_data | signature`: the input of the call to the registration contract. It is 2014 bytes for a validator and 1978 for a builder. The call is made from the withdrawal address of the validator, or the execution address of the builder, with the fee the contract asks for.
+One JSON object per account is printed: `account`, `path`, `bls_pubkey`, `xmss_pubkey`, `vrf_data` (validators), `pq_data` (the 40-byte public key, then for a validator the 40-byte VRF root), `leaf_index`, `signature` (the leanXMSS signature as leanVM encodes it, which starts with the leaf index in 4 little-endian bytes) and `calldata`, which is `bls_pubkey | pq_data | BE32(leaf_index) | signature without its leaf index`: the input of the call to the registration contract. It is 2392 bytes for a validator and 2352 for a builder. The call is made from the withdrawal address of the validator, or the execution address of the builder, with the fee the contract asks for, a fixed 0.0005 ETH.
+
+The layout is the one of the registration contracts of [ethereum/sys-asm#62](https://github.com/ethereum/sys-asm/pull/62). It has no consolidation target and no sweep threshold, which EIP-8483 adds to a validator request, and the tool makes no consolidation requests.
 
 Example, the first 4 validators of a mnemonic on a devnet, with the keys of the `pq-keys` example:
 ```shell
@@ -665,7 +667,7 @@ Commands, flags, outputs and file layouts are the same, so the tool can replace 
 
 Changed:
 
-- `pq-keys` makes the keys of leanVM `0.23.0-beta.3`, the old tool those of `0.19`: public keys and VRF roots are 36 bytes instead of 32, keys are built over the ranges of the new required flags `--xmss-leaves` and `--vrf-slots`, the records of `<name>.bin` are 72 bytes, `<name>.vrf` and `<name>.xmss` hold the caches of leanVM in place of the tree state of slot 0 and the tree cache of 14696 bytes, and `<name>.json` is new. See [`pq-keys`](#pq-keys). Networks on leanVM `0.19` need the old tool.
+- `pq-keys` makes the keys of leanVM `0.24.0-beta.1`, the old tool those of `0.19`: public keys and VRF roots are 40 bytes instead of 32, keys are built over the ranges of the new required flags `--xmss-leaves` and `--vrf-slots`, the records of `<name>.bin` are 80 bytes, `<name>.vrf` and `<name>.xmss` hold the caches of leanVM in place of the tree state of slot 0 and the tree cache of 14696 bytes, and `<name>.json` is new. See [`pq-keys`](#pq-keys). Networks on leanVM `0.19` need the old tool.
 - `bls-address-change` prints `to_execution_address` EIP-55 checksummed instead of lowercase. This is the only change to an output.
 - A reversed range (`--source-max` below `--source-min`) is an error.
 - `--gpu` takes selectors (`all`, `opencl`, `cuda:1`, lists), and `auto` uses all GPUs of a backend instead of the first one. `auto`, `metal`, `cuda` and `off` keep their meaning.

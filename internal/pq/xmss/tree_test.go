@@ -17,7 +17,7 @@ import (
 // build without cgo checks the tree against leanVM with it.
 const (
 	vectorSeed   = "aa81fb7ad2abaadad451a643181480e0c96b3edbfd71a09aea5fe5032072227e"
-	vectorPubkey = "eda7887e252e0ac24496efa34f3c18c114bbfc26aaa7f6f59ae068728855cde9f690a569"
+	vectorPubkey = "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06"
 )
 
 func vectorTree(t *testing.T, leaves pq.Range) *Tree {
@@ -87,7 +87,7 @@ func TestNodes(t *testing.T) {
 		first, count := CacheNodes(test.leaves)
 		assert.Equal(t, test.cacheFirst, first, "first node of the cache over %s", test.leaves)
 		assert.Equal(t, test.cacheCount, count, "nodes of the cache over %s", test.leaves)
-		assert.Equal(t, 8+18*count, CacheSize(test.leaves))
+		assert.Equal(t, 8+20*count, CacheSize(test.leaves))
 
 		first, count = WholeNodes(test.leaves)
 		assert.Equal(t, test.wholeCount, count, "whole nodes over %s", test.leaves)
@@ -150,8 +150,8 @@ func TestKernelKey(t *testing.T) {
 	tree := vectorTree(t, pq.Range{First: 0, Last: 4095})
 	key := tree.KernelKey()
 
-	// The public parameter in 3 lanes, of which the last holds 2 bytes, then the seed.
-	assert.Zero(t, key[2]>>16)
+	// The public parameter in 3 lanes, of which the last holds 4 bytes, then the seed.
+	assert.Zero(t, key[2]>>32)
 
 	// The tree of the kernel hashes the nodes of the key that have all their leaves
 	// in the range, and does not know the range.

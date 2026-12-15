@@ -2,9 +2,9 @@
 // (Metal, CUDA, OpenCL), and the registry that turns a --gpu selector into devices.
 //
 // The contract is expressed in plain keccak lanes and nodes. For a VRF tree a backend
-// gets the absorbed VRF_SECRET block of secret batch 0 and a run of 36-byte nodes of
+// gets the absorbed VRF_SECRET block of secret batch 0 and a run of 40-byte nodes of
 // one layer of the tree, for a leanXMSS key the public parameter and the seed of the
-// key and a run of 18-byte nodes of level 10 of its tree. It returns these nodes. The
+// key and a run of 20-byte nodes of level 10 of its tree. It returns these nodes. The
 // caller verifies them on the CPU and hashes the levels above them.
 package gpu
 
@@ -35,9 +35,9 @@ const (
 	// TreeDepth is the depth of a VRF tree.
 	TreeDepth = 32
 	// NodeSize is the size of a tree node in bytes.
-	NodeSize = 36
-	// NodeLanes is the number of 64-bit lanes a device holds a node in: the node in
-	// little-endian order, and 4 zero bytes at the end of the last lane.
+	NodeSize = 40
+	// NodeLanes is the number of 64-bit lanes a device holds a node in, little
+	// endian.
 	NodeLanes = 5
 	// NodeBufferSize is the size in bytes of a node in a device buffer.
 	NodeBufferSize = 8 * NodeLanes
@@ -48,9 +48,9 @@ type Node = [NodeSize]byte
 
 const (
 	// XMSSNodeSize is the size of a node of the tree of a leanXMSS key in bytes.
-	XMSSNodeSize = 18
+	XMSSNodeSize = 20
 	// XMSSNodeLanes is the number of 64-bit lanes a device holds such a node in: the
-	// node in little-endian order, and 6 zero bytes at the end of the last lane.
+	// node in little-endian order, and 4 zero bytes at the end of the last lane.
 	XMSSNodeLanes = 3
 	// XMSSNodeBufferSize is the size in bytes of such a node in a device buffer.
 	XMSSNodeBufferSize = 8 * XMSSNodeLanes
@@ -105,7 +105,7 @@ type TreeResult struct {
 
 // XMSSJob asks for Count nodes of level 10 of the tree of a leanXMSS key, from the node
 // with the index First on: the roots of the subtrees over the leaves First<<10 to
-// (First+Count)<<10 - 1, all of which are leaves of the key. Key holds the 18-byte
+// (First+Count)<<10 - 1, all of which are leaves of the key. Key holds the 20-byte
 // public parameter of the key in lanes 0 to 2 and its 32-byte seed in lanes 3 to 6,
 // little endian (see xmss.Tree.KernelKey).
 type XMSSJob struct {

@@ -52,11 +52,20 @@ const (
 	pubkeySize = xmss.PublicKeySize
 	// rootSize is the length of a VRF root, which a VRF state record starts with.
 	rootSize = vrf.ValueSize
+
+	// LeanVM is the release of leanVM whose keys the files hold, as the parameters
+	// file names it.
+	LeanVM = "0.24"
+	// leanVMUnnamed is the release of the keys of a parameters file that names none.
+	leanVMUnnamed = "0.23"
 )
 
-// Params is the content of the parameters file, <FileBase>.json: the ranges the keys of
-// the other files were built over. A key is only the same key over the same range.
+// Params is the content of the parameters file, <FileBase>.json: the release of leanVM
+// and the ranges the keys of the other files were built over. A key is only the same key
+// over the same range.
 type Params struct {
+	// LeanVM is the release of leanVM the keys are those of.
+	LeanVM string `json:"leanvm"`
 	// XMSSLeaves is the range of leaves of the leanXMSS keys, as pq.Range.String.
 	XMSSLeaves string `json:"xmss_leaves"`
 	// VRFSlots is the range of slots of the VRF keys, empty for accounts without one.
@@ -193,7 +202,7 @@ func (c Config) validate() error {
 
 // params is the content of the parameters file of the config.
 func (c Config) params() Params {
-	p := Params{XMSSLeaves: c.Leaves.String()}
+	p := Params{LeanVM: LeanVM, XMSSLeaves: c.Leaves.String()}
 
 	if c.withVRF() {
 		p.VRFSlots = c.VRFSlots.String()
@@ -283,8 +292,9 @@ func (g *generator) Run(ctx context.Context) (res *Result, err error) {
 
 // writeParams writes the parameters file of the key files at base, or checks the one of
 // an earlier run: keys built over other ranges are other keys, and do not complete its
-// files. Key files without a parameters file are those of an earlier version of this
-// tool, whose records have other sizes: they are not completed either.
+// files. Key files of another release of leanVM, and key files without a parameters file,
+// which an earlier version of this tool wrote, have other records: they are not
+// completed either.
 func writeParams(base string, params Params) error {
 	path := base + paramsFileExt
 
@@ -293,9 +303,9 @@ func writeParams(base string, params Params) error {
 	if errors.Is(err, os.ErrNotExist) {
 		for _, ext := range []string{keyFileExt, cacheFileExt, vrfFileExt} {
 			if _, statErr := os.Stat(base + ext); statErr == nil {
-				return fmt.Errorf("%s is there without %s: its keys are not those of leanVM 0.23, "+
+				return fmt.Errorf("%s is there without %s: its keys are not those of leanVM %s, "+
 					"written by an earlier version of this tool, use another output directory",
-					base+ext, path)
+					base+ext, path, LeanVM)
 			} else if !errors.Is(statErr, os.ErrNotExist) {
 				return statErr
 			}
@@ -319,6 +329,10 @@ func writeParams(base string, params Params) error {
 		return fmt.Errorf("failed to decode %s: %w", path, err)
 	}
 
+	if err := checkLeanVM(path, existing); err != nil {
+		return err
+	}
+
 	if existing != params {
 		return fmt.Errorf(
 			"%s has leanXMSS leaves %q and VRF slots %q, this run has %q and %q: "+
@@ -327,6 +341,22 @@ func writeParams(base string, params Params) error {
 	}
 
 	return nil
+}
+
+// checkLeanVM fails unless the parameters file at path, with params, is of the keys of
+// LeanVM.
+func checkLeanVM(path string, params Params) error {
+	if params.LeanVM == LeanVM {
+		return nil
+	}
+
+	release := params.LeanVM
+	if release == "" {
+		release = leanVMUnnamed
+	}
+
+	return fmt.Errorf("%s is of keys of leanVM %s, which are not those of leanVM %s: "+
+		"make the keys again in another output directory", path, release, LeanVM)
 }
 
 // runStages builds the leanXMSS keys and hashes the VRF keys. Hashers that leave the

@@ -55,7 +55,7 @@ func prefixToLanes(prefix [7]uint64) [prefixLanes]uint32 {
 }
 
 // nodeFromLanes converts the first 10 words, a node as the shader stores it (the 5
-// little-endian lanes of the node, interleaved), into the 36 bytes of the node.
+// little-endian lanes of the node, interleaved), into the 40 bytes of the node.
 func nodeFromLanes(words []uint32) gpu.Node {
 	var lanes [gpu.NodeLanes]uint64
 	for lane := range lanes {

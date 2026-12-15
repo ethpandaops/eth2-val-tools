@@ -326,11 +326,11 @@ func TestXMSSStage(t *testing.T) {
 	require.Len(t, caches, 2*testCacheSize)
 
 	t.Run("public keys", func(t *testing.T) {
-		assert.Equal(t, testPubkey, hex.EncodeToString(keys[:36]))
-		assert.NotEqual(t, keys[:36], keys[72:108])
-		assert.NotEqual(t, make([]byte, 36), keys[72:108])
-		assert.Equal(t, roots[36:72], keys[36:72])
-		assert.Equal(t, roots[36:72], keys[108:144])
+		assert.Equal(t, testPubkey, hex.EncodeToString(keys[:40]))
+		assert.NotEqual(t, keys[:40], keys[80:120])
+		assert.NotEqual(t, make([]byte, 40), keys[80:120])
+		assert.Equal(t, roots[40:80], keys[40:80])
+		assert.Equal(t, roots[40:80], keys[120:160])
 	})
 
 	t.Run("tree caches", func(t *testing.T) {
@@ -354,7 +354,7 @@ func TestXMSSStage(t *testing.T) {
 
 	t.Run("keystores", func(t *testing.T) {
 		for account := range uint64(2) {
-			pubkey := hex.EncodeToString(keys[account*KeyRecordSize : account*KeyRecordSize+36])
+			pubkey := hex.EncodeToString(keys[account*KeyRecordSize : account*KeyRecordSize+40])
 
 			var parsed erc8519.Keystore
 
@@ -401,9 +401,9 @@ func TestXMSSStage(t *testing.T) {
 
 		plainKeys := readFile(t, plain.keyPath())
 
-		require.Len(t, plainKeys, KeyRecordSize+36)
+		require.Len(t, plainKeys, KeyRecordSize+40)
 		assert.Equal(t, make([]byte, KeyRecordSize), plainKeys[:KeyRecordSize])
-		assert.Equal(t, keys[72:108], plainKeys[72:])
+		assert.Equal(t, keys[80:120], plainKeys[80:])
 
 		assert.NoFileExists(t, plain.cachePath())
 		assert.NoDirExists(t, filepath.Join(plain.cfg.OutDir, "keys"))
@@ -428,7 +428,7 @@ func TestXMSSStage(t *testing.T) {
 		require.ErrorContains(t, err, "failed to build the leanXMSS key of account 0: ")
 		require.ErrorContains(t, err, filepath.Join("secrets", "0x"+testPubkey))
 
-		assert.Equal(t, keys[:36], readFile(t, failing.keyPath()))
+		assert.Equal(t, keys[:40], readFile(t, failing.keyPath()))
 		assert.Empty(t, hook.AllEntries())
 	})
 
@@ -444,15 +444,15 @@ func TestXMSSStage(t *testing.T) {
 		otherCaches := readFile(t, other.cachePath())
 
 		// Two nodes of level 10 per key.
-		require.Len(t, otherCaches, 2*(8+2*18))
-		require.Len(t, otherKeys, KeyRecordSize+36)
-		assert.NotEqual(t, keys[:36], otherKeys[:36])
-		assert.NotEqual(t, keys[72:108], otherKeys[72:108])
+		require.Len(t, otherCaches, 2*(8+2*20))
+		require.Len(t, otherKeys, KeyRecordSize+40)
+		assert.NotEqual(t, keys[:40], otherKeys[:40])
+		assert.NotEqual(t, keys[80:120], otherKeys[80:120])
 
 		seeds, err := erc8517.Derive(seed, 1, erc8517.RoleValidator, 1)
 		require.NoError(t, err)
 		require.NoError(t, xmss.VerifyCache(
-			seeds.XMSS, [pubkeySize]byte(otherKeys[72:108]), otherCaches[8+2*18:]))
+			seeds.XMSS, [pubkeySize]byte(otherKeys[80:120]), otherCaches[8+2*20:]))
 	})
 }
 
@@ -501,14 +501,14 @@ func TestXMSSStageResume(t *testing.T) {
 		keysAfter := readFile(t, stage.keyPath())
 		cachesAfter := readFile(t, stage.cachePath())
 
-		assert.Equal(t, marked[:36], keysAfter[:36])
+		assert.Equal(t, marked[:40], keysAfter[:40])
 		assert.Equal(t, markedCaches[:testCacheSize], cachesAfter[:testCacheSize])
-		assert.Equal(t, keys[36:], keysAfter[36:])
+		assert.Equal(t, keys[40:], keysAfter[40:])
 		assert.Equal(t, caches[testCacheSize:], cachesAfter[testCacheSize:])
 
 		// The account that kept its marked public key got a keystore under it.
 		assert.FileExists(t, filepath.Join(stage.cfg.OutDir, "keys",
-			"0x"+hex.EncodeToString(marked[:36]), "voting-keystore.json"))
+			"0x"+hex.EncodeToString(marked[:40]), "voting-keystore.json"))
 	})
 
 	t.Run("without tree caches", func(t *testing.T) {
@@ -521,7 +521,7 @@ func TestXMSSStageResume(t *testing.T) {
 
 		marked := append([]byte(nil), keys...)
 		marked[0] ^= 0xff
-		clear(marked[KeyRecordSize : KeyRecordSize+36])
+		clear(marked[KeyRecordSize : KeyRecordSize+40])
 		require.NoError(t, os.WriteFile(stage.keyPath(), marked, 0o644))
 
 		_, err = stage.run(ctx, t)
@@ -529,8 +529,8 @@ func TestXMSSStageResume(t *testing.T) {
 
 		keysAfter := readFile(t, stage.keyPath())
 
-		assert.Equal(t, marked[:36], keysAfter[:36])
-		assert.Equal(t, keys[36:], keysAfter[36:])
+		assert.Equal(t, marked[:40], keysAfter[:40])
+		assert.Equal(t, keys[40:], keysAfter[40:])
 	})
 
 	t.Run("tree caches asked for after a run without", func(t *testing.T) {
@@ -688,7 +688,7 @@ func TestXMSSStageBuilders(t *testing.T) {
 			// Every account has its keystore.
 			keys := readFile(t, built.keyPath())
 			for account := 1; account < 3; account++ {
-				pubkey := hex.EncodeToString(keys[account*KeyRecordSize:][:36])
+				pubkey := hex.EncodeToString(keys[account*KeyRecordSize:][:40])
 				assert.FileExists(t, filepath.Join(built.cfg.OutDir, "keys", "0x"+pubkey,
 					"voting-keystore.json"))
 			}
@@ -744,8 +744,8 @@ func TestXMSSStageBuildersResume(t *testing.T) {
 		assert.Empty(t, readFile(t, stage.keyPath()))
 
 		caches := readFile(t, stage.cachePath())
-		require.Len(t, caches, 8+2*18)
-		assert.Equal(t, want.Cache[8:8+2*18], caches[8:])
+		require.Len(t, caches, 8+2*20)
+		assert.Equal(t, want.Cache[8:8+2*20], caches[8:])
 
 		return stage
 	}
@@ -792,7 +792,7 @@ func TestXMSSStageBuildersResume(t *testing.T) {
 
 		// A write of node 1 that a crash tore: half of the node is there.
 		caches := readFile(t, stage.cachePath())
-		clear(caches[8+18+9:])
+		clear(caches[8+20+10:])
 		require.NoError(t, os.WriteFile(stage.cachePath(), caches, 0o644))
 
 		asked, _ := resume(t, stage)

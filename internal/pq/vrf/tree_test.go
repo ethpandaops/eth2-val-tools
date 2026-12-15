@@ -43,7 +43,7 @@ func shake256(size int, parts ...[]byte) []byte {
 	return out
 }
 
-func shake36(parts ...[]byte) vrf.Value {
+func shake40(parts ...[]byte) vrf.Value {
 	return vrf.Value(shake256(vrf.ValueSize, parts...))
 }
 
@@ -56,7 +56,7 @@ func le64(v uint64) []byte {
 // leaf at height 0, and the hash of its children otherwise.
 func nodeByTheRule(seed [32]byte, slots pq.Range, height int, index uint64) vrf.Value {
 	if (index+1)<<height <= uint64(slots.First) || index<<height > uint64(slots.Last) {
-		return shake36([]byte("VRF_SURROGATE"), seed[:], le64(index), []byte{byte(height)})
+		return shake40([]byte("VRF_SURROGATE"), seed[:], le64(index), []byte{byte(height)})
 	}
 
 	if height == 0 {
@@ -74,15 +74,15 @@ func TestHashes(t *testing.T) {
 	slots := []uint64{0, 1, 1023, 1024, 1<<32 - 1, 0x89abcdef}
 
 	for _, slot := range slots {
-		// The secrets of a batch are one SHAKE256 stream, 36 bytes per slot.
-		stream := shake256(1024*36, []byte("VRF_SECRET"), seed[:], le64(slot/1024))
-		at := 36 * (slot % 1024)
+		// The secrets of a batch are one SHAKE256 stream, 40 bytes per slot.
+		stream := shake256(1024*40, []byte("VRF_SECRET"), seed[:], le64(slot/1024))
+		at := 40 * (slot % 1024)
 
 		secret := vrf.Secret(seed, slot)
-		assert.Equal(t, vrf.Value(stream[at:at+36]), secret, "secret %d", slot)
+		assert.Equal(t, vrf.Value(stream[at:at+40]), secret, "secret %d", slot)
 
 		leaf := vrf.Leaf(secret, slot)
-		assert.Equal(t, shake36([]byte("VRF_LEAF"), secret[:], le64(slot)), leaf, "leaf %d", slot)
+		assert.Equal(t, shake40([]byte("VRF_LEAF"), secret[:], le64(slot)), leaf, "leaf %d", slot)
 
 		node, err := vrf.Subtree(seed, 0, slot)
 		require.NoError(t, err)
@@ -90,11 +90,11 @@ func TestHashes(t *testing.T) {
 	}
 
 	left, right := vrf.Secret(seed, 1), vrf.Secret(seed, 2)
-	assert.Equal(t, shake36(left[:], right[:]), vrf.HashPair(left, right))
+	assert.Equal(t, shake40(left[:], right[:]), vrf.HashPair(left, right))
 	assert.NotEqual(t, vrf.HashPair(left, right), vrf.HashPair(right, left))
 
 	assert.Equal(t,
-		shake36([]byte("VRF_SURROGATE"), seed[:], le64(0x0123456789abcdef), []byte{31}),
+		shake40([]byte("VRF_SURROGATE"), seed[:], le64(0x0123456789abcdef), []byte{31}),
 		vrf.Surrogate(seed, 31, 0x0123456789abcdef))
 }
 
@@ -165,7 +165,7 @@ func TestLayerHeightAndCacheSize(t *testing.T) {
 
 	for _, tt := range tests {
 		assert.Equal(t, tt.height, vrf.LayerHeight(tt.slots), "height of %s", tt.slots)
-		assert.Equal(t, 8+36*tt.nodes, vrf.CacheSize(tt.slots), "cache of %s", tt.slots)
+		assert.Equal(t, 8+40*tt.nodes, vrf.CacheSize(tt.slots), "cache of %s", tt.slots)
 	}
 }
 
@@ -179,11 +179,11 @@ func TestComputeKeyVectors(t *testing.T) {
 		root  string
 	}{
 		{pq.Range{Last: 1<<16 - 1},
-			"feb68af1d340b0ebbc5695f8fdaa6c4a509bebe4214f2bed435e44df85a5c51c74d9e455"},
+			"5cd7e3fd2bd19a602839b8c5f50dab8ca67c89469276d873e4fed3f14abbb08d09d62e4c3f9a5bf7"},
 		{pq.Range{Last: 1<<20 - 1},
-			"9fb5a1b014846d69695f8f0e5c2c5059db4191eeaaae130dc88c2d20c7d0be00775b253c"},
+			"e2ccab16ee0eb9f65934addf8b38b063e6935729f771b86265845951b984187a5f07f5aadeddcbe9"},
 		{pq.Range{Last: 1<<24 - 1},
-			"9197389cf51f35ae3ef9d499c45599eefea791e1e8f1cf9e3782f298b0ece3e5ec81ac31"},
+			"e9efc9ff5bb1233e3146e2cf8f7fb392f1c7d05f111ad8818e7fb5330891594a89299a4122b98960"},
 	}
 
 	for _, tt := range tests {

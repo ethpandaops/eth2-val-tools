@@ -2,14 +2,14 @@
 // key: the tree specification, a CPU hasher, and a hasher that runs on a GPU worker and
 // verifies its result on the CPU.
 //
-// The tree has depth 32, one leaf per slot. Every value is 36 bytes, and SHAKE256_36 is
-// the first 36 bytes of SHAKE256 (i, b and j as 8 little-endian bytes, h as 1 byte):
+// The tree has depth 32, one leaf per slot. Every value is 40 bytes, and SHAKE256_40 is
+// the first 40 bytes of SHAKE256 (i, b and j as 8 little-endian bytes, h as 1 byte):
 //
-//	secret batch b   SHAKE256("VRF_SECRET" | seed | b) read to 1024 * 36 bytes
-//	secret i         the 36 bytes at 36 * (i mod 1024) of secret batch i / 1024
-//	leaf i           SHAKE256_36("VRF_LEAF" | secret i | i)
-//	node             SHAKE256_36(left | right)
-//	surrogate        SHAKE256_36("VRF_SURROGATE" | seed | j | h)
+//	secret batch b   SHAKE256("VRF_SECRET" | seed | b) read to 1024 * 40 bytes
+//	secret i         the 40 bytes at 40 * (i mod 1024) of secret batch i / 1024
+//	leaf i           SHAKE256_40("VRF_LEAF" | secret i | i)
+//	node             SHAKE256_40(left | right)
+//	surrogate        SHAKE256_40("VRF_SURROGATE" | seed | j | h)
 //
 // A key is built over a range of slots. The key of the full range is the one of the
 // specification. In a key pruned to a smaller range, the node at height h and index j
@@ -39,7 +39,7 @@ const (
 	// TreeDepth is the depth of a VRF tree: 2^32 slots.
 	TreeDepth = 32
 	// ValueSize is the size in bytes of a secret, a leaf, a node and a root.
-	ValueSize = 36
+	ValueSize = 40
 	// BatchHeight is the height of the subtree whose secrets come from one SHAKE256
 	// call.
 	BatchHeight = 10
@@ -72,9 +72,9 @@ type Key struct {
 	Cache []byte
 }
 
-// shake36 is SHAKE256_36 of data. The state does not escape, so the compiler keeps it on
+// shake40 is SHAKE256_40 of data. The state does not escape, so the compiler keeps it on
 // the stack.
-func shake36(data []byte) (out Value) {
+func shake40(data []byte) (out Value) {
 	h := sha3.NewSHAKE256()
 	// SHAKE: Write and Read never return an error.
 	_, _ = h.Write(data)
@@ -97,7 +97,7 @@ func secretBatch(seed *[32]byte, batch uint64, out *[batchSize * ValueSize]byte)
 	_, _ = h.Read(out[:])
 }
 
-// Secret is the secret of a slot: the 36 bytes at 36 * (slot mod 1024) of
+// Secret is the secret of a slot: the 40 bytes at 40 * (slot mod 1024) of
 // SHAKE256("VRF_SECRET" | seed | le64(slot / 1024)).
 func Secret(seed [32]byte, slot uint64) Value {
 	var stream [batchSize * ValueSize]byte
@@ -110,7 +110,7 @@ func Secret(seed [32]byte, slot uint64) Value {
 }
 
 // Leaf is the leaf of a slot with the given secret:
-// SHAKE256_36("VRF_LEAF" | secret | le64(slot)).
+// SHAKE256_40("VRF_LEAF" | secret | le64(slot)).
 func Leaf(secret Value, slot uint64) Value {
 	var buf [len(leafDomain) + ValueSize + 8]byte
 
@@ -118,21 +118,21 @@ func Leaf(secret Value, slot uint64) Value {
 	n += copy(buf[n:], secret[:])
 	binary.LittleEndian.PutUint64(buf[n:], slot)
 
-	return shake36(buf[:])
+	return shake40(buf[:])
 }
 
-// HashPair is the parent of two nodes: SHAKE256_36(left | right).
+// HashPair is the parent of two nodes: SHAKE256_40(left | right).
 func HashPair(left, right Value) Value {
 	var buf [2 * ValueSize]byte
 
 	copy(buf[:ValueSize], left[:])
 	copy(buf[ValueSize:], right[:])
 
-	return shake36(buf[:])
+	return shake40(buf[:])
 }
 
 // Surrogate is the node at the given height and index of a pruned key that has no slot
-// of the range below it: SHAKE256_36("VRF_SURROGATE" | seed | le64(index) | height).
+// of the range below it: SHAKE256_40("VRF_SURROGATE" | seed | le64(index) | height).
 func Surrogate(seed [32]byte, height int, index uint64) Value {
 	var buf [len(surrogateDomain) + 41]byte
 
@@ -141,7 +141,7 @@ func Surrogate(seed [32]byte, height int, index uint64) Value {
 	binary.LittleEndian.PutUint64(buf[n:], index)
 	buf[n+8] = byte(height)
 
-	return shake36(buf[:])
+	return shake40(buf[:])
 }
 
 // Subtree is the node at the given height and index of the full tree of seed: the root

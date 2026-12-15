@@ -20,7 +20,7 @@ import (
 // builds it.
 const (
 	testSeed   = "aa81fb7ad2abaadad451a643181480e0c96b3edbfd71a09aea5fe5032072227e"
-	testPubkey = "eda7887e252e0ac24496efa34f3c18c114bbfc26aaa7f6f59ae068728855cde9f690a569"
+	testPubkey = "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06"
 )
 
 var testLeaves = pq.Range{First: 0, Last: 15}
@@ -54,8 +54,8 @@ func TestPublicKey(t *testing.T) {
 	for _, leaves := range []pq.Range{{First: 0, Last: 16}, {First: 1, Last: 15}, {First: 0, Last: 0}} {
 		other, err := PublicKey(seed, leaves)
 		require.NoError(t, err)
-		assert.NotEqual(t, pubkey[:18], other[:18], "root over %s", leaves)
-		assert.NotEqual(t, pubkey[18:], other[18:], "public parameter over %s", leaves)
+		assert.NotEqual(t, pubkey[:20], other[:20], "root over %s", leaves)
+		assert.NotEqual(t, pubkey[20:], other[20:], "public parameter over %s", leaves)
 	}
 
 	otherSeed := seed
@@ -152,7 +152,7 @@ func TestVerifyCache(t *testing.T) {
 		{name: "other public parameter", seed: seed, pubkey: otherParam, cache: cache},
 		{name: "other seed", seed: otherSeed, pubkey: pubkey, cache: cache},
 		{name: "truncated", seed: seed, pubkey: pubkey, cache: cache[:len(cache)-1]},
-		{name: "a node too many", seed: seed, pubkey: pubkey, cache: append(flipped(8), make([]byte, 18)...)},
+		{name: "a node too many", seed: seed, pubkey: pubkey, cache: append(flipped(8), make([]byte, 20)...)},
 		{name: "empty", seed: seed, pubkey: pubkey, cache: nil},
 	}
 

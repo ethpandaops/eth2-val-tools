@@ -39,6 +39,10 @@ func OpenStored(dir string, seed []byte, chainID uint64, role erc8517.Role) (*St
 		return nil, fmt.Errorf("failed to decode %s: %w", s.base+paramsFileExt, err)
 	}
 
+	if err := checkLeanVM(s.base+paramsFileExt, params); err != nil {
+		return nil, err
+	}
+
 	if s.leaves, err = pq.ParseRange(params.XMSSLeaves); err != nil {
 		return nil, fmt.Errorf("bad leanXMSS leaves in %s: %w", s.base+paramsFileExt, err)
 	}

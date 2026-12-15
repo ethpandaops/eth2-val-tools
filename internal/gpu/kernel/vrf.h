@@ -2,19 +2,18 @@
  * vrf.h - the leanVRF Merkle tree on SHAKE256, shared by all kernels.
  * Requires platform.h. No includes, no compiler switches, no C++.
  *
- * All values are little-endian u64 lanes. A node is 36 bytes, held in PQVRF_NODE_LANES
- * lanes whose last 4 bytes are zero. Pointer arguments are private (stack) memory: an
- * entry point copies what it reads from a device buffer.
+ * All values are little-endian u64 lanes. A node is 40 bytes, PQVRF_NODE_LANES lanes.
+ * Pointer arguments are private (stack) memory: an entry point copies what it reads from
+ * a device buffer.
  *
  *   keccak_f(s)                       Keccak-f[1600] on a 25-lane state
- *   leaf(secret, index, out)          out = SHAKE256_36("VRF_LEAF" | secret | le64(index)),
- *                                     secret as PQVRF_VALUE_WORDS little-endian u32 words
- *   pair(l, r, out)                   out = SHAKE256_36(l | r)
+ *   leaf(secret, index, out)          out = SHAKE256_40("VRF_LEAF" | secret | le64(index))
+ *   pair(l, r, out)                   out = SHAKE256_40(l | r)
  *   subtree_root(pre, t, subh, root)  root of the 2^subh leaves starting at leaf t << subh,
  *                                     PQVRF_BATCH_LOG <= subh <= PQVRF_MAX_SUBTREE_HEIGHT
  *
- * The secrets of the 2^PQVRF_BATCH_LOG leaves of batch b are the first 1024 * 36 bytes of
- * SHAKE256("VRF_SECRET" | seed | le64(b)), 36 bytes per leaf: subtree_root squeezes them
+ * The secrets of the 2^PQVRF_BATCH_LOG leaves of batch b are the first 1024 * 40 bytes of
+ * SHAKE256("VRF_SECRET" | seed | le64(b)), 40 bytes per leaf: subtree_root squeezes them
  * block by block and hashes each leaf as soon as its secret is read.
  *
  * pre is the 56-byte block "VRF_SECRET" | seed | le64(0) | 0x1f as 7 lanes: the padded
@@ -34,13 +33,11 @@
 /* The byte after a SHAKE256 input: the domain bits of SHAKE and the first padding bit. */
 #define PQVRF_SHAKE_PAD ((u64)0x1fUL)
 
-/* A node: 36 bytes, 9 u32 words, in 5 lanes of which the last holds one word. */
+/* A node: 40 bytes in 5 lanes. */
 #define PQVRF_NODE_LANES 5
-#define PQVRF_VALUE_WORDS 9
-#define PQVRF_LOW_WORD ((u64)0xffffffffUL)
 
-/* The SHAKE256 rate in u32 words, and the height of the subtree of one secret batch. */
-#define PQVRF_RATE_WORDS 34
+/* The SHAKE256 rate in lanes, and the height of the subtree of one secret batch. */
+#define PQVRF_RATE_LANES 17
 #define PQVRF_BATCH_LOG 10
 
 /* "VRF_LEAF" as one lane. */
@@ -152,36 +149,35 @@ PQVRF_FN void keccak_f(u64 *s) {
     s[24] = a24;
 }
 
-PQVRF_FN void leaf(const u32 *secret, u64 index, u64 *out) {
+PQVRF_FN void leaf(const u64 *secret, u64 index, u64 *out) {
     u64 s[25];
     for (int k = 0; k < 25; k++) s[k] = 0;
     s[0] = PQVRF_LEAF_DOMAIN;
-    for (int k = 0; k < 4; k++) s[1 + k] = (u64)secret[2 * k] | ((u64)secret[2 * k + 1] << 32);
-    s[5] = (u64)secret[8] | (index << 32);
-    s[6] = (index >> 32) | (PQVRF_SHAKE_PAD << 32);
+    for (int k = 0; k < PQVRF_NODE_LANES; k++) s[1 + k] = secret[k];
+    s[6] = index;
+    s[7] = PQVRF_SHAKE_PAD;
     s[16] = PQVRF_PAD_END;
     keccak_f(s);
-    for (int k = 0; k < 4; k++) out[k] = s[k];
-    out[4] = s[4] & PQVRF_LOW_WORD;
+    for (int k = 0; k < PQVRF_NODE_LANES; k++) out[k] = s[k];
 }
 
 PQVRF_FN void pair(const u64 *l, const u64 *r, u64 *out) {
     u64 s[25];
     for (int k = 0; k < 25; k++) s[k] = 0;
-    for (int k = 0; k < 4; k++) s[k] = l[k];
-    s[4] = l[4] | (r[0] << 32);
-    for (int k = 0; k < 4; k++) s[5 + k] = (r[k] >> 32) | (r[k + 1] << 32);
-    s[9] = PQVRF_SHAKE_PAD;
+    for (int k = 0; k < PQVRF_NODE_LANES; k++) {
+        s[k] = l[k];
+        s[PQVRF_NODE_LANES + k] = r[k];
+    }
+    s[10] = PQVRF_SHAKE_PAD;
     s[16] = PQVRF_PAD_END;
     keccak_f(s);
-    for (int k = 0; k < 4; k++) out[k] = s[k];
-    out[4] = s[4] & PQVRF_LOW_WORD;
+    for (int k = 0; k < PQVRF_NODE_LANES; k++) out[k] = s[k];
 }
 
 /*
  * Leaves are hashed in order and merged upwards as soon as a left sibling waits on the
  * same level, so only one pending node per level is kept. The secrets of a batch are
- * read word by word from the squeezed state, which is permuted again when its rate is
+ * read lane by lane from the squeezed state, which is permuted again when its rate is
  * used up.
  */
 PQVRF_FN void subtree_root(const u64 *pre, u32 t, u32 subh, u64 *root) {
@@ -200,15 +196,15 @@ PQVRF_FN void subtree_root(const u64 *pre, u32 t, u32 subh, u64 *root) {
         s[16] = PQVRF_PAD_END;
         keccak_f(s);
         for (u32 e = 0; e < ((u32)1 << PQVRF_BATCH_LOG); e++, i++) {
-            u32 secret[PQVRF_VALUE_WORDS];
+            u64 secret[PQVRF_NODE_LANES];
             u64 n[PQVRF_NODE_LANES];
             int stored = 0;
-            for (int k = 0; k < PQVRF_VALUE_WORDS; k++) {
-                if (pos == PQVRF_RATE_WORDS) {
+            for (int k = 0; k < PQVRF_NODE_LANES; k++) {
+                if (pos == PQVRF_RATE_LANES) {
                     keccak_f(s);
                     pos = 0;
                 }
-                secret[k] = (u32)(s[pos >> 1] >> (32 * (pos & 1)));
+                secret[k] = s[pos];
                 pos++;
             }
             leaf(secret, first + i, n);

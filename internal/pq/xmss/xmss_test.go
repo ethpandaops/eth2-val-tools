@@ -24,9 +24,9 @@ func TestCacheSize(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		assert.Equal(t, 8+18*test.nodes, CacheSize(test.leaves), "leaves %s", test.leaves)
+		assert.Equal(t, 8+20*test.nodes, CacheSize(test.leaves), "leaves %s", test.leaves)
 	}
 
-	// The cache of the full key, the 72 MiB leanVM names.
-	assert.Equal(t, 72<<20+8, CacheSize(pq.FullRange))
+	// The cache of the full key, the 80 MiB leanVM names.
+	assert.Equal(t, 80<<20+8, CacheSize(pq.FullRange))
 }
