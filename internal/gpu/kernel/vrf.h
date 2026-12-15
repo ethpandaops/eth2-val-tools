@@ -7,6 +7,7 @@
  * a device buffer.
  *
  *   keccak_f(s)                       Keccak-f[1600] on a 25-lane state
+ *   keccak_f5(s)                      the same, for lanes 0..4 of the result only
  *   leaf(secret, index, out)          out = SHAKE256_40("VRF_LEAF" | secret | le64(index))
  *   pair(l, r, out)                   out = SHAKE256_40(l | r)
  *   subtree_root(pre, t, subh, root)  root of the 2^subh leaves starting at leaf t << subh,
@@ -53,6 +54,74 @@ PQVRF_CONST u64 pqvrf_rc[24] = {
     (u64)0x000000000000800aUL, (u64)0x800000008000000aUL, (u64)0x8000000080008081UL,
     (u64)0x8000000000008080UL, (u64)0x0000000080000001UL, (u64)0x8000000080008008UL};
 
+/*
+ * One round on the lanes a0..a24. Theta is folded into the lanes as they are rotated:
+ * b = rol(a ^ c[x-1] ^ rol(c[x+1], 1)).
+ */
+#define PQVRF_ROUND(rc) \
+    { \
+        u64 c0 = a0 ^ a5 ^ a10 ^ a15 ^ a20; \
+        u64 c1 = a1 ^ a6 ^ a11 ^ a16 ^ a21; \
+        u64 c2 = a2 ^ a7 ^ a12 ^ a17 ^ a22; \
+        u64 c3 = a3 ^ a8 ^ a13 ^ a18 ^ a23; \
+        u64 c4 = a4 ^ a9 ^ a14 ^ a19 ^ a24; \
+        u64 t = PQVRF_ROL(c1, 1); \
+        u64 b0 = a0 ^ c4 ^ t; \
+        u64 b7 = PQVRF_ROL(a10 ^ c4 ^ t, 3); \
+        u64 b14 = PQVRF_ROL(a20 ^ c4 ^ t, 18); \
+        u64 b16 = PQVRF_ROL(a5 ^ c4 ^ t, 36); \
+        u64 b23 = PQVRF_ROL(a15 ^ c4 ^ t, 41); \
+        t = PQVRF_ROL(c2, 1); \
+        u64 b1 = PQVRF_ROL(a6 ^ c0 ^ t, 44); \
+        u64 b8 = PQVRF_ROL(a16 ^ c0 ^ t, 45); \
+        u64 b10 = PQVRF_ROL(a1 ^ c0 ^ t, 1); \
+        u64 b17 = PQVRF_ROL(a11 ^ c0 ^ t, 10); \
+        u64 b24 = PQVRF_ROL(a21 ^ c0 ^ t, 2); \
+        t = PQVRF_ROL(c3, 1); \
+        u64 b2 = PQVRF_ROL(a12 ^ c1 ^ t, 43); \
+        u64 b9 = PQVRF_ROL(a22 ^ c1 ^ t, 61); \
+        u64 b11 = PQVRF_ROL(a7 ^ c1 ^ t, 6); \
+        u64 b18 = PQVRF_ROL(a17 ^ c1 ^ t, 15); \
+        u64 b20 = PQVRF_ROL(a2 ^ c1 ^ t, 62); \
+        t = PQVRF_ROL(c4, 1); \
+        u64 b3 = PQVRF_ROL(a18 ^ c2 ^ t, 21); \
+        u64 b5 = PQVRF_ROL(a3 ^ c2 ^ t, 28); \
+        u64 b12 = PQVRF_ROL(a13 ^ c2 ^ t, 25); \
+        u64 b19 = PQVRF_ROL(a23 ^ c2 ^ t, 56); \
+        u64 b21 = PQVRF_ROL(a8 ^ c2 ^ t, 55); \
+        t = PQVRF_ROL(c0, 1); \
+        u64 b4 = PQVRF_ROL(a24 ^ c3 ^ t, 14); \
+        u64 b6 = PQVRF_ROL(a9 ^ c3 ^ t, 20); \
+        u64 b13 = PQVRF_ROL(a19 ^ c3 ^ t, 8); \
+        u64 b15 = PQVRF_ROL(a4 ^ c3 ^ t, 27); \
+        u64 b22 = PQVRF_ROL(a14 ^ c3 ^ t, 39); \
+        a0 = b0 ^ (~b1 & b2) ^ (rc); \
+        a1 = b1 ^ (~b2 & b3); \
+        a2 = b2 ^ (~b3 & b4); \
+        a3 = b3 ^ (~b4 & b0); \
+        a4 = b4 ^ (~b0 & b1); \
+        a5 = b5 ^ (~b6 & b7); \
+        a6 = b6 ^ (~b7 & b8); \
+        a7 = b7 ^ (~b8 & b9); \
+        a8 = b8 ^ (~b9 & b5); \
+        a9 = b9 ^ (~b5 & b6); \
+        a10 = b10 ^ (~b11 & b12); \
+        a11 = b11 ^ (~b12 & b13); \
+        a12 = b12 ^ (~b13 & b14); \
+        a13 = b13 ^ (~b14 & b10); \
+        a14 = b14 ^ (~b10 & b11); \
+        a15 = b15 ^ (~b16 & b17); \
+        a16 = b16 ^ (~b17 & b18); \
+        a17 = b17 ^ (~b18 & b19); \
+        a18 = b18 ^ (~b19 & b15); \
+        a19 = b19 ^ (~b15 & b16); \
+        a20 = b20 ^ (~b21 & b22); \
+        a21 = b21 ^ (~b22 & b23); \
+        a22 = b22 ^ (~b23 & b24); \
+        a23 = b23 ^ (~b24 & b20); \
+        a24 = b24 ^ (~b20 & b21); \
+    }
+
 PQVRF_FN void keccak_f(u64 *s) {
     u64 a0 = s[0], a1 = s[1], a2 = s[2], a3 = s[3], a4 = s[4];
     u64 a5 = s[5], a6 = s[6], a7 = s[7], a8 = s[8], a9 = s[9];
@@ -60,67 +129,7 @@ PQVRF_FN void keccak_f(u64 *s) {
     u64 a15 = s[15], a16 = s[16], a17 = s[17], a18 = s[18], a19 = s[19];
     u64 a20 = s[20], a21 = s[21], a22 = s[22], a23 = s[23], a24 = s[24];
     for (int r = 0; r < 24; r++) {
-        u64 c0 = a0 ^ a5 ^ a10 ^ a15 ^ a20;
-        u64 c1 = a1 ^ a6 ^ a11 ^ a16 ^ a21;
-        u64 c2 = a2 ^ a7 ^ a12 ^ a17 ^ a22;
-        u64 c3 = a3 ^ a8 ^ a13 ^ a18 ^ a23;
-        u64 c4 = a4 ^ a9 ^ a14 ^ a19 ^ a24;
-        u64 d0 = c4 ^ PQVRF_ROL(c1, 1);
-        u64 d1 = c0 ^ PQVRF_ROL(c2, 1);
-        u64 d2 = c1 ^ PQVRF_ROL(c3, 1);
-        u64 d3 = c2 ^ PQVRF_ROL(c4, 1);
-        u64 d4 = c3 ^ PQVRF_ROL(c0, 1);
-        u64 b0 = (a0 ^ d0);
-        u64 b1 = PQVRF_ROL(a6 ^ d1, 44);
-        u64 b2 = PQVRF_ROL(a12 ^ d2, 43);
-        u64 b3 = PQVRF_ROL(a18 ^ d3, 21);
-        u64 b4 = PQVRF_ROL(a24 ^ d4, 14);
-        u64 b5 = PQVRF_ROL(a3 ^ d3, 28);
-        u64 b6 = PQVRF_ROL(a9 ^ d4, 20);
-        u64 b7 = PQVRF_ROL(a10 ^ d0, 3);
-        u64 b8 = PQVRF_ROL(a16 ^ d1, 45);
-        u64 b9 = PQVRF_ROL(a22 ^ d2, 61);
-        u64 b10 = PQVRF_ROL(a1 ^ d1, 1);
-        u64 b11 = PQVRF_ROL(a7 ^ d2, 6);
-        u64 b12 = PQVRF_ROL(a13 ^ d3, 25);
-        u64 b13 = PQVRF_ROL(a19 ^ d4, 8);
-        u64 b14 = PQVRF_ROL(a20 ^ d0, 18);
-        u64 b15 = PQVRF_ROL(a4 ^ d4, 27);
-        u64 b16 = PQVRF_ROL(a5 ^ d0, 36);
-        u64 b17 = PQVRF_ROL(a11 ^ d1, 10);
-        u64 b18 = PQVRF_ROL(a17 ^ d2, 15);
-        u64 b19 = PQVRF_ROL(a23 ^ d3, 56);
-        u64 b20 = PQVRF_ROL(a2 ^ d2, 62);
-        u64 b21 = PQVRF_ROL(a8 ^ d3, 55);
-        u64 b22 = PQVRF_ROL(a14 ^ d4, 39);
-        u64 b23 = PQVRF_ROL(a15 ^ d0, 41);
-        u64 b24 = PQVRF_ROL(a21 ^ d1, 2);
-        a0 = b0 ^ (~b1 & b2);
-        a1 = b1 ^ (~b2 & b3);
-        a2 = b2 ^ (~b3 & b4);
-        a3 = b3 ^ (~b4 & b0);
-        a4 = b4 ^ (~b0 & b1);
-        a5 = b5 ^ (~b6 & b7);
-        a6 = b6 ^ (~b7 & b8);
-        a7 = b7 ^ (~b8 & b9);
-        a8 = b8 ^ (~b9 & b5);
-        a9 = b9 ^ (~b5 & b6);
-        a10 = b10 ^ (~b11 & b12);
-        a11 = b11 ^ (~b12 & b13);
-        a12 = b12 ^ (~b13 & b14);
-        a13 = b13 ^ (~b14 & b10);
-        a14 = b14 ^ (~b10 & b11);
-        a15 = b15 ^ (~b16 & b17);
-        a16 = b16 ^ (~b17 & b18);
-        a17 = b17 ^ (~b18 & b19);
-        a18 = b18 ^ (~b19 & b15);
-        a19 = b19 ^ (~b15 & b16);
-        a20 = b20 ^ (~b21 & b22);
-        a21 = b21 ^ (~b22 & b23);
-        a22 = b22 ^ (~b23 & b24);
-        a23 = b23 ^ (~b24 & b20);
-        a24 = b24 ^ (~b20 & b21);
-        a0 ^= pqvrf_rc[r];
+        PQVRF_ROUND(pqvrf_rc[r])
     }
     s[0] = a0;
     s[1] = a1;
@@ -149,6 +158,40 @@ PQVRF_FN void keccak_f(u64 *s) {
     s[24] = a24;
 }
 
+/*
+ * keccak_f for a state of which only lanes 0..4 are read afterwards, the first row: the
+ * last round computes nothing else, which saves most of it. The other lanes of s are
+ * left as they were. Every hash of a leaf, of a pair of nodes and of a chain step of a
+ * leanXMSS key reads no more than that.
+ */
+PQVRF_FN void keccak_f5(u64 *s) {
+    u64 a0 = s[0], a1 = s[1], a2 = s[2], a3 = s[3], a4 = s[4];
+    u64 a5 = s[5], a6 = s[6], a7 = s[7], a8 = s[8], a9 = s[9];
+    u64 a10 = s[10], a11 = s[11], a12 = s[12], a13 = s[13], a14 = s[14];
+    u64 a15 = s[15], a16 = s[16], a17 = s[17], a18 = s[18], a19 = s[19];
+    u64 a20 = s[20], a21 = s[21], a22 = s[22], a23 = s[23], a24 = s[24];
+    for (int r = 0; r < 23; r++) {
+        PQVRF_ROUND(pqvrf_rc[r])
+    }
+    {
+        u64 c0 = a0 ^ a5 ^ a10 ^ a15 ^ a20;
+        u64 c1 = a1 ^ a6 ^ a11 ^ a16 ^ a21;
+        u64 c2 = a2 ^ a7 ^ a12 ^ a17 ^ a22;
+        u64 c3 = a3 ^ a8 ^ a13 ^ a18 ^ a23;
+        u64 c4 = a4 ^ a9 ^ a14 ^ a19 ^ a24;
+        u64 b0 = a0 ^ c4 ^ PQVRF_ROL(c1, 1);
+        u64 b1 = PQVRF_ROL(a6 ^ c0 ^ PQVRF_ROL(c2, 1), 44);
+        u64 b2 = PQVRF_ROL(a12 ^ c1 ^ PQVRF_ROL(c3, 1), 43);
+        u64 b3 = PQVRF_ROL(a18 ^ c2 ^ PQVRF_ROL(c4, 1), 21);
+        u64 b4 = PQVRF_ROL(a24 ^ c3 ^ PQVRF_ROL(c0, 1), 14);
+        s[0] = b0 ^ (~b1 & b2) ^ pqvrf_rc[23];
+        s[1] = b1 ^ (~b2 & b3);
+        s[2] = b2 ^ (~b3 & b4);
+        s[3] = b3 ^ (~b4 & b0);
+        s[4] = b4 ^ (~b0 & b1);
+    }
+}
+
 PQVRF_FN void leaf(const u64 *secret, u64 index, u64 *out) {
     u64 s[25];
     for (int k = 0; k < 25; k++) s[k] = 0;
@@ -157,7 +200,7 @@ PQVRF_FN void leaf(const u64 *secret, u64 index, u64 *out) {
     s[6] = index;
     s[7] = PQVRF_SHAKE_PAD;
     s[16] = PQVRF_PAD_END;
-    keccak_f(s);
+    keccak_f5(s);
     for (int k = 0; k < PQVRF_NODE_LANES; k++) out[k] = s[k];
 }
 
@@ -170,7 +213,7 @@ PQVRF_FN void pair(const u64 *l, const u64 *r, u64 *out) {
     }
     s[10] = PQVRF_SHAKE_PAD;
     s[16] = PQVRF_PAD_END;
-    keccak_f(s);
+    keccak_f5(s);
     for (int k = 0; k < PQVRF_NODE_LANES; k++) out[k] = s[k];
 }
 
@@ -198,7 +241,7 @@ PQVRF_FN void subtree_root(const u64 *pre, u32 t, u32 subh, u64 *root) {
         for (u32 e = 0; e < ((u32)1 << PQVRF_BATCH_LOG); e++, i++) {
             u64 secret[PQVRF_NODE_LANES];
             u64 n[PQVRF_NODE_LANES];
-            int stored = 0;
+            u32 j = 0;
             for (int k = 0; k < PQVRF_NODE_LANES; k++) {
                 if (pos == PQVRF_RATE_LANES) {
                     keccak_f(s);
@@ -208,19 +251,15 @@ PQVRF_FN void subtree_root(const u64 *pre, u32 t, u32 subh, u64 *root) {
                 pos++;
             }
             leaf(secret, first + i, n);
-            for (u32 j = 0; j < subh; j++) {
-                if (!stored) {
-                    if (((i >> j) & 1) == 0) {
-                        for (int k = 0; k < PQVRF_NODE_LANES; k++) lvl[j][k] = n[k];
-                        stored = 1;
-                    } else {
-                        u64 m[PQVRF_NODE_LANES];
-                        pair(lvl[j], n, m);
-                        for (int k = 0; k < PQVRF_NODE_LANES; k++) n[k] = m[k];
-                    }
-                }
+            while (j < subh && ((i >> j) & 1) != 0) {
+                u64 m[PQVRF_NODE_LANES];
+                pair(lvl[j], n, m);
+                for (int k = 0; k < PQVRF_NODE_LANES; k++) n[k] = m[k];
+                j++;
             }
-            if (!stored) {
+            if (j < subh) {
+                for (int k = 0; k < PQVRF_NODE_LANES; k++) lvl[j][k] = n[k];
+            } else {
                 for (int k = 0; k < PQVRF_NODE_LANES; k++) root[k] = n[k];
             }
         }

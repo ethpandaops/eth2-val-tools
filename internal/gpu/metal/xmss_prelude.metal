@@ -28,3 +28,10 @@ static inline void keccak_f(thread ulong *s) {
     for (int k = 0; k < 25; k++) s[k] = spread(e[k]) | (spread(o[k]) << 1);
 }
 
+// keccak_f for a state of which only lanes 0..4 are read afterwards. xmss.h asks for it
+// where the kernels of vrf.h skip most of the last round; here it is the whole
+// permutation.
+static inline void keccak_f5(thread ulong *s) {
+    keccak_f(s);
+}
+

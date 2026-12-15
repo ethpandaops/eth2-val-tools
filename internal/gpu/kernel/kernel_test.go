@@ -57,7 +57,7 @@ func TestOpenCLSources(t *testing.T) {
 		{
 			name:     "vrf.h",
 			source:   sources[1],
-			contains: []string{"void keccak_f(", "void leaf(", "void pair(", "void subtree_root("},
+			contains: []string{"void keccak_f(", "void keccak_f5(", "void leaf(", "void pair(", "void subtree_root("},
 		},
 		{
 			name:     "xmss.h",
