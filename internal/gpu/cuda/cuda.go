@@ -6,8 +6,13 @@
 // to build or to run it.
 //
 // Every worker owns one OS thread for its whole life. The driver binds a context to a
-// thread, so all driver state of a worker (context, module, buffers) lives on that
-// thread and nowhere else: the package keeps no state besides the bound symbol table.
+// thread, so all driver state of a worker (context, stream, module, buffers) lives on
+// that thread and nowhere else: the package keeps no state besides the bound symbol
+// table.
+//
+// The workers of one device share its primary context. Each queues its copies and
+// launches on a stream of its own and waits for that stream only, so a worker never
+// waits for the kernels of another one.
 package cuda
 
 import (
@@ -33,7 +38,13 @@ const (
 	vendor = "NVIDIA"
 	// blockSize is the thread block size of a launch. The kernels return at once for
 	// threads beyond the count they are given, so grids are rounded up to it.
-	blockSize = 256
+	//
+	// A block is placed on a multiprocessor as a whole, and the subtree and the leanXMSS
+	// leaves kernels take more than 128 registers a thread: of blocks of 256 threads only
+	// one fits on a multiprocessor of 65536 registers, of blocks of 128 three do. On an
+	// RTX 3090 that is 384 instead of 256 threads per multiprocessor, and 5% less time
+	// for a VRF key and for a leanXMSS key. Blocks of 64 threads gain nothing more.
+	blockSize = 128
 	// subtreeParts is the number of launches the subtrees of one job are split into,
 	// which bounds the time of one launch and lets a job stop between them.
 	subtreeParts = 16
@@ -47,6 +58,9 @@ const (
 	deviceNameSize = 256
 	// mebibyte is the unit device memory is reported in.
 	mebibyte = 1 << 20
+	// streamNonBlocking is CU_STREAM_NON_BLOCKING: the stream does not wait for the
+	// work on the default stream of the context.
+	streamNonBlocking = 1
 )
 
 // errClosed is returned by a worker that was closed.
@@ -443,12 +457,16 @@ type session struct {
 	subtreeHeight int
 
 	retained  bool    // the primary context of the device is retained
+	stream    uintptr // CUstream of the worker, every copy and launch is queued on it
 	module    uintptr // CUmodule
 	subtree   uintptr // CUfunction
 	reduce    uintptr // CUfunction
 	prefix    uint64  // CUdeviceptr of the 56-byte prefix of a tree, or key of a leanXMSS job
 	nodes     uint64  // CUdeviceptr of the node buffer
 	nodesSize uint64  // bytes, 0 when there is none
+
+	// prefixLanes is the host memory the prefix buffer is written from.
+	prefixLanes [7]uint64
 
 	xmssLeaves    uintptr // CUfunction
 	xmssReduce    uintptr // CUfunction
@@ -474,6 +492,12 @@ func (s *session) open() error {
 
 	if rc := s.drv.cuCtxSetCurrent(cuContext); rc != cuSuccess {
 		return s.drv.wrap("cuCtxSetCurrent", rc)
+	}
+
+	if rc := s.drv.cuStreamCreate(&s.stream, streamNonBlocking); rc != cuSuccess {
+		s.stream = 0
+
+		return s.drv.wrap("cuStreamCreate", rc)
 	}
 
 	// The image is a fatbin: it carries its own length and needs no terminator.
@@ -516,7 +540,15 @@ func (s *session) open() error {
 // close releases everything open acquired and hashTree allocated. It runs on the
 // worker thread, after open succeeded or failed.
 func (s *session) close() error {
-	errs := make([]error, 0, 6)
+	errs := make([]error, 0, 8)
+
+	// A job that stopped early may have left a copy of its prefix queued: nothing is
+	// freed while the stream still works.
+	if s.stream != 0 {
+		if rc := s.drv.cuStreamSynchronize(s.stream); rc != cuSuccess {
+			errs = append(errs, s.drv.wrap("cuStreamSynchronize", rc))
+		}
+	}
 
 	if err := s.freeNodes(); err != nil {
 		errs = append(errs, err)
@@ -540,6 +572,14 @@ func (s *session) close() error {
 		}
 
 		s.module, s.subtree, s.reduce, s.xmssLeaves, s.xmssReduce = 0, 0, 0, 0, 0
+	}
+
+	if s.stream != 0 {
+		if rc := s.drv.cuStreamDestroy(s.stream); rc != cuSuccess {
+			errs = append(errs, s.drv.wrap("cuStreamDestroy_v2", rc))
+		}
+
+		s.stream = 0
 	}
 
 	if s.retained {
@@ -620,8 +660,8 @@ func (s *session) hashTree(ctx context.Context, job gpu.TreeJob) (*gpu.TreeResul
 		return nil, err
 	}
 
-	if rc := s.drv.cuMemcpyHtoD(s.prefix, &job.Prefix[0], prefixSize); rc != cuSuccess {
-		return nil, s.drv.wrap("cuMemcpyHtoD_v2", rc)
+	if err := s.writePrefix(job.Prefix); err != nil {
+		return nil, err
 	}
 
 	if err := s.launchSubtrees(ctx, layout); err != nil {
@@ -659,8 +699,8 @@ func (s *session) launchSubtrees(ctx context.Context, layout gpu.Layout) error {
 				s.drv.wrap("cuLaunchKernel", rc))
 		}
 
-		if rc := s.drv.cuCtxSynchronize(); rc != cuSuccess {
-			return fmt.Errorf("the subtree kernel failed: %w", s.drv.wrap("cuCtxSynchronize", rc))
+		if err := s.wait("the subtree kernel"); err != nil {
+			return err
 		}
 	}
 
@@ -681,15 +721,15 @@ func (s *session) launchReduce(layout gpu.Layout) error {
 		if rc := s.launch(s.reduce, s.args.pairs, &s.args.reduce[0]); rc != cuSuccess {
 			// Let the launches before this one finish: the buffer they write to may be
 			// freed by the next job. The launch failure is the error to report.
-			_ = s.drv.cuCtxSynchronize()
+			_ = s.drv.cuStreamSynchronize(s.stream)
 
 			return fmt.Errorf("the reduce kernel failed to launch: %w",
 				s.drv.wrap("cuLaunchKernel", rc))
 		}
 	}
 
-	if rc := s.drv.cuCtxSynchronize(); rc != cuSuccess {
-		return fmt.Errorf("the reduce kernel failed: %w", s.drv.wrap("cuCtxSynchronize", rc))
+	if err := s.wait("the reduce kernel"); err != nil {
+		return err
 	}
 
 	return nil
@@ -700,10 +740,48 @@ func (s *session) launchReduce(layout gpu.Layout) error {
 func (s *session) launch(function uintptr, count uint32, params *unsafe.Pointer) cuResult {
 	grid := (count + blockSize - 1) / blockSize
 
-	rc := s.drv.cuLaunchKernel(function, grid, 1, 1, blockSize, 1, 1, 0, 0, params, nil)
+	rc := s.drv.cuLaunchKernel(function, grid, 1, 1, blockSize, 1, 1, 0, s.stream, params, nil)
 	runtime.KeepAlive(s)
 
 	return rc
+}
+
+// wait blocks until everything queued on the stream of the worker is done, and reports
+// a failure of it as one of what, the kernel that was queued last.
+func (s *session) wait(what string) error {
+	if rc := s.drv.cuStreamSynchronize(s.stream); rc != cuSuccess {
+		return fmt.Errorf("%s failed: %w", what, s.drv.wrap("cuStreamSynchronize", rc))
+	}
+
+	return nil
+}
+
+// writePrefix queues the copy of the 7 lanes of a job, the prefix of a tree or the key
+// of a leanXMSS job, to the prefix buffer. The driver may read the host memory after
+// the call returned, so the lanes are copied from the session, which neither moves nor
+// goes away, and not from the job.
+func (s *session) writePrefix(lanes [7]uint64) error {
+	s.prefixLanes = lanes
+
+	rc := s.drv.cuMemcpyHtoDAsync(s.prefix, &s.prefixLanes[0], prefixSize, s.stream)
+	if rc != cuSuccess {
+		return s.drv.wrap("cuMemcpyHtoDAsync_v2", rc)
+	}
+
+	return nil
+}
+
+// read copies size bytes at source of a device buffer into lanes, after everything
+// queued on the stream before, and waits for the copy.
+func (s *session) read(lanes []uint64, source, size uint64) error {
+	if rc := s.drv.cuMemcpyDtoHAsync(&lanes[0], source, uintptr(size), s.stream); rc != cuSuccess {
+		// Let what is queued finish: the buffers it uses may be freed by the next job.
+		_ = s.drv.cuStreamSynchronize(s.stream)
+
+		return s.drv.wrap("cuMemcpyDtoHAsync_v2", rc)
+	}
+
+	return s.wait("the copy of the nodes")
 }
 
 // readNodes reads count nodes from the node at offset of the node buffer on. The device
@@ -711,9 +789,8 @@ func (s *session) launch(function uintptr, count uint32, params *unsafe.Pointer)
 func (s *session) readNodes(offset, count uint64) (*gpu.TreeResult, error) {
 	lanes := make([]uint64, count*gpu.NodeLanes)
 
-	rc := s.drv.cuMemcpyDtoH(&lanes[0], s.nodes+offset*nodeSize, uintptr(count*nodeSize))
-	if rc != cuSuccess {
-		return nil, s.drv.wrap("cuMemcpyDtoH_v2", rc)
+	if err := s.read(lanes, s.nodes+offset*nodeSize, count*nodeSize); err != nil {
+		return nil, err
 	}
 
 	result := &gpu.TreeResult{Nodes: make([]gpu.Node, count)}
@@ -782,8 +859,8 @@ func (s *session) hashXMSS(ctx context.Context, job gpu.XMSSJob) (*gpu.XMSSResul
 		return nil, err
 	}
 
-	if rc := s.drv.cuMemcpyHtoD(s.prefix, &job.Key[0], prefixSize); rc != cuSuccess {
-		return nil, s.drv.wrap("cuMemcpyHtoD_v2", rc)
+	if err := s.writePrefix(job.Key); err != nil {
+		return nil, err
 	}
 
 	s.args.prefix = s.prefix
@@ -805,9 +882,8 @@ func (s *session) hashXMSS(ctx context.Context, job gpu.XMSSJob) (*gpu.XMSSResul
 				s.drv.wrap("cuLaunchKernel", rc))
 		}
 
-		if rc := s.drv.cuCtxSynchronize(); rc != cuSuccess {
-			return nil, fmt.Errorf("the leanXMSS leaves kernel failed: %w",
-				s.drv.wrap("cuCtxSynchronize", rc))
+		if err := s.wait("the leanXMSS leaves kernel"); err != nil {
+			return nil, err
 		}
 	}
 
@@ -825,24 +901,22 @@ func (s *session) hashXMSS(ctx context.Context, job gpu.XMSSJob) (*gpu.XMSSResul
 		if rc := s.launch(s.xmssReduce, s.args.xmssPairs, &s.args.xmssReduce[0]); rc != cuSuccess {
 			// Let the launches before this one finish: the buffer they write to may be
 			// freed by the next job. The launch failure is the error to report.
-			_ = s.drv.cuCtxSynchronize()
+			_ = s.drv.cuStreamSynchronize(s.stream)
 
 			return nil, fmt.Errorf("the leanXMSS reduce kernel failed to launch: %w",
 				s.drv.wrap("cuLaunchKernel", rc))
 		}
 	}
 
-	if rc := s.drv.cuCtxSynchronize(); rc != cuSuccess {
-		return nil, fmt.Errorf("the leanXMSS reduce kernel failed: %w",
-			s.drv.wrap("cuCtxSynchronize", rc))
+	if err := s.wait("the leanXMSS reduce kernel"); err != nil {
+		return nil, err
 	}
 
 	offset, count := layout.Level(layout.Top())
 	lanes := make([]uint64, count*gpu.XMSSNodeLanes)
 
-	rc := s.drv.cuMemcpyDtoH(&lanes[0], s.xmssNodes+offset*xmssNodeSize, uintptr(count*xmssNodeSize))
-	if rc != cuSuccess {
-		return nil, s.drv.wrap("cuMemcpyDtoH_v2", rc)
+	if err := s.read(lanes, s.xmssNodes+offset*xmssNodeSize, count*xmssNodeSize); err != nil {
+		return nil, err
 	}
 
 	result := &gpu.XMSSResult{Nodes: make([]gpu.XMSSNode, count)}

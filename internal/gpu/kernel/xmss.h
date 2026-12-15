@@ -1,7 +1,8 @@
 /*
  * xmss.h - the tree of a leanXMSS key on Keccak-256, shared by all kernels.
- * Requires platform.h and keccak_f(s), Keccak-f[1600] on a 25-lane state: vrf.h, or the
- * Metal shader's. No includes, no compiler switches, no C++.
+ * Requires platform.h, keccak_f(s), Keccak-f[1600] on a 25-lane state, and keccak_f5(s),
+ * the same for a state of which only lanes 0..4 are read afterwards: vrf.h, or the Metal
+ * shader's. No includes, no compiler switches, no C++.
  *
  * All values are little-endian u64 lanes. A node is 20 bytes, held in PQXMSS_NODE_LANES
  * lanes whose last 4 bytes are zero. Pointer arguments are private (stack) memory,
@@ -106,7 +107,7 @@ PQVRF_FN void xmss_leaf(PQVRF_PTR u64 *key, u32 e, PQVRF_PTR u64 *out) {
             s[6] = (v[0] >> 48) | (v[1] << 16);
             s[7] = (v[1] >> 48) | (v[2] << 16) | ((u64)0x01UL << 48);
             s[16] = PQXMSS_PAD_END;
-            keccak_f(s);
+            keccak_f5(s);
             v[0] = s[0];
             v[1] = s[1];
             v[2] = s[2] & PQXMSS_LOW_HALF;
@@ -124,7 +125,7 @@ PQVRF_FN void xmss_leaf(PQVRF_PTR u64 *key, u32 e, PQVRF_PTR u64 *out) {
     /* 42 + 80 * 20 bytes are 12 blocks and 10 bytes: the padding starts in lane 1. */
     pk[apos >> 2] ^= (u64)0x01UL << (16 * (apos & 3));
     pk[16] ^= PQXMSS_PAD_END;
-    keccak_f(pk);
+    keccak_f5(pk);
     out[0] = pk[0];
     out[1] = pk[1];
     out[2] = pk[2] & PQXMSS_LOW_HALF;
@@ -140,7 +141,7 @@ PQVRF_FN void xmss_node(PQVRF_PTR u64 *key, u32 level, u32 j, PQVRF_PTR u64 *l, 
     s[9] = (r[1] >> 16) | (r[2] << 48);
     s[10] = (r[2] >> 16) | ((u64)0x01UL << 16);
     s[16] = PQXMSS_PAD_END;
-    keccak_f(s);
+    keccak_f5(s);
     out[0] = s[0];
     out[1] = s[1];
     out[2] = s[2] & PQXMSS_LOW_HALF;

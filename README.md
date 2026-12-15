@@ -343,7 +343,7 @@ The record files are indexed by account number, not by position in the range of 
 
 #### Timing
 
-Measured with this repository. The rows of leanVM `0.23.0-beta.3` were measured before the move to 160 bits and are stale: a leanXMSS one-time key now takes 266 Keccak permutations instead of 237, about 12% more, and a VRF key about 1% more. CUDA and OpenCL on NVIDIA have not been measured with `0.24` yet.
+Measured with this repository. The rows of leanVM `0.23.0-beta.3` were measured before the move to 160 bits and are stale: a leanXMSS one-time key now takes 266 Keccak permutations instead of 237, about 12% more, and a VRF key about 1% more.
 
 | Key | Range | Machine | leanVM | Time per account |
 | --- | --- | --- | --- | --- |
@@ -354,6 +354,10 @@ Measured with this repository. The rows of leanVM `0.23.0-beta.3` were measured 
 | leanXMSS | `2^16` leaves | Apple M5 Max, `metal` | `0.24` | 31 ms (16 keys in 0.5 s) |
 | VRF | `full` | Apple M5 Max, `metal` | `0.24` | 8.4 s |
 | VRF | `full` | 18 threads of an Apple M5 Max, no GPU | `0.24` | 1.9 min |
+| leanXMSS | `full` | NVIDIA RTX 3090, `cuda` | `0.24` | about 10 min (extrapolated from `2^26` leaves in 9.3 s) |
+| leanXMSS | `2^16` leaves | NVIDIA RTX 3090, `cuda` | `0.24` | 29 ms (256 keys in 7.4 s) |
+| VRF | `full` | NVIDIA RTX 3090, `cuda` | `0.24` | 4.8 s |
+| VRF | `full` | NVIDIA RTX 3090, `opencl` | `0.24` | 4.7 s |
 | leanXMSS | `2^16` leaves | one core of an Intel i9-14900K, leanVM | `0.23` | 1.5 s |
 | leanXMSS | `2^18` leaves | one core of an Intel i9-14900K, leanVM | `0.23` | 5.9 s |
 | leanXMSS | `full` | one core of an Intel i9-14900K, leanVM | `0.23` | about 27 h (extrapolated from the smaller ranges, not run) |
@@ -367,9 +371,9 @@ Measured with this repository. The rows of leanVM `0.23.0-beta.3` were measured 
 | VRF | `2^20` slots | NVIDIA RTX 3090 | `0.23` | 10 to 30 ms |
 | VRF | `2^20` slots | 32 threads of an Intel i9-14900K, no GPU | `0.23` | 40 ms |
 
-A whole run for 256 validators with `--xmss-leaves=0:65535 --vrf-slots=0:1048575` takes 11 s on an Apple M5 Max with `metal` and 32 s without a GPU (`0.24`). With `0.23` it took 10 s on the i9-14900K with the RTX 3090, and 38 s on the i9-14900K alone, where it is the time of the leanXMSS keys.
+A whole run for 256 validators with `--xmss-leaves=0:65535 --vrf-slots=0:1048575` takes 11 s on an Apple M5 Max with `metal` and 32 s without a GPU, and 7.4 s on an Intel i9-14900K with an RTX 3090 (`0.24`). With `0.23` it took 38 s on the i9-14900K alone, where it is the time of the leanXMSS keys.
 
-A full leanXMSS key is `2^32` one-time keys of 266 Keccak permutations each. Keys over the full range for a large network are a matter of GPU time, about 9 minutes per account and RTX 3090 with `0.23`, and of storage: the tree caches of 10,000 accounts are 781 GiB.
+A full leanXMSS key is `2^32` one-time keys of 266 Keccak permutations each. Keys over the full range for a large network are a matter of GPU time, about 10 minutes per account and RTX 3090, and of storage: the tree caches of 10,000 accounts are 781 GiB.
 
 With a GPU, both kinds of keys are hashed on it in turn, the leanXMSS keys of a small range four at a time, while the CPU checks the nodes of the GPU. Without one, leanVM builds the leanXMSS keys `--max-parallel` at a time, one core each, and then the VRF keys are hashed one after the other, each on all cores.
 
@@ -527,7 +531,7 @@ docker run --rm --gpus all -v "$PWD/pq_keys:/data" ghcr.io/ethpandaops/eth2-val-
 
 ### Platform status
 
-- CUDA and OpenCL were verified on Linux with an NVIDIA GPU with the kernels of leanVM `0.23`. The kernels of `0.24` have not been run on an NVIDIA GPU yet. OpenCL also runs on pocl (CPU) in CI.
+- CUDA and OpenCL are verified on Linux with an NVIDIA RTX 3090 (`0.24`). OpenCL also runs on pocl (CPU) in CI.
 - OpenCL has not yet been run on AMD or Intel GPUs. With `ETH2_VAL_TOOLS_OPENCL_DARWIN=1` it runs on Apple's OpenCL, where the kernels of `0.24` are verified on an Apple M5 Max.
 - Metal is verified on an Apple M1 (`0.23`) and an Apple M5 Max (`0.24`).
 - The Windows paths of CUDA and OpenCL compile, but have not been run on real hardware.
