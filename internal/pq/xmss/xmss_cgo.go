@@ -14,8 +14,8 @@ import (
 const Supported = true
 
 // secretKey builds the key of a seed over a range of leaves. The caller closes it. The
-// build runs on one thread and cannot be stopped: it takes about 25 microseconds per
-// leaf, which is more than a day for the full range.
+// build runs on one thread and cannot be stopped: it takes about 20 microseconds per
+// leaf, which is about a day for the full range.
 func secretKey(seed [32]byte, leaves pq.Range) (*leanpq.XmssSecretKey, error) {
 	if err := leaves.Validate(); err != nil {
 		return nil, err

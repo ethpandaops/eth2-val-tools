@@ -343,26 +343,33 @@ The record files are indexed by account number, not by position in the range of 
 
 #### Timing
 
-Measured with this repository:
+Measured with this repository. The rows of leanVM `0.23.0-beta.3` were measured before the move to 160 bits and are stale: a leanXMSS one-time key now takes 266 Keccak permutations instead of 237, about 12% more, and a VRF key about 1% more. CUDA and OpenCL on NVIDIA have not been measured with `0.24` yet.
 
-| Key | Range | Machine | Time per account |
-| --- | --- | --- | --- |
-| leanXMSS | `2^16` leaves | one core of an Intel i9-14900K, leanVM | 1.5 s |
-| leanXMSS | `2^18` leaves | one core of an Intel i9-14900K, leanVM | 5.9 s |
-| leanXMSS | `full` | one core of an Intel i9-14900K, leanVM | about 27 h (extrapolated from the smaller ranges, not run) |
-| leanXMSS | `full` | NVIDIA RTX 3090 | 9 min |
-| leanXMSS | `full` | Apple M1 | about 2.4 h (extrapolated from 2 minutes of a run) |
-| leanXMSS | `2^16` leaves | NVIDIA RTX 3090 | 35 ms (256 keys in 9 s) |
-| VRF | `full` | NVIDIA RTX 3090, `cuda` | 5.3 s |
-| VRF | `full` | NVIDIA RTX 3090, `opencl` | 5.1 s |
-| VRF | `full` | Apple M1, `metal` | 90 s |
-| VRF | `full` | 32 threads of an Intel i9-14900K, no GPU | 2.5 min |
-| VRF | `2^20` slots | NVIDIA RTX 3090 | 10 to 30 ms |
-| VRF | `2^20` slots | 32 threads of an Intel i9-14900K, no GPU | 40 ms |
+| Key | Range | Machine | leanVM | Time per account |
+| --- | --- | --- | --- | --- |
+| leanXMSS | `2^16` leaves | one core of an Apple M5 Max, leanVM | `0.24` | 1.25 s |
+| leanXMSS | `2^18` leaves | one core of an Apple M5 Max, leanVM | `0.24` | 4.9 s |
+| leanXMSS | `full` | one core of an Apple M5 Max, leanVM | `0.24` | about 22 h (extrapolated from the smaller ranges, not run) |
+| leanXMSS | `full` | Apple M5 Max, `metal` | `0.24` | about 17 min (extrapolated from `2^26` leaves in 16 s) |
+| leanXMSS | `2^16` leaves | Apple M5 Max, `metal` | `0.24` | 31 ms (16 keys in 0.5 s) |
+| VRF | `full` | Apple M5 Max, `metal` | `0.24` | 8.4 s |
+| VRF | `full` | 18 threads of an Apple M5 Max, no GPU | `0.24` | 1.9 min |
+| leanXMSS | `2^16` leaves | one core of an Intel i9-14900K, leanVM | `0.23` | 1.5 s |
+| leanXMSS | `2^18` leaves | one core of an Intel i9-14900K, leanVM | `0.23` | 5.9 s |
+| leanXMSS | `full` | one core of an Intel i9-14900K, leanVM | `0.23` | about 27 h (extrapolated from the smaller ranges, not run) |
+| leanXMSS | `full` | NVIDIA RTX 3090 | `0.23` | 9 min |
+| leanXMSS | `full` | Apple M1 | `0.23` | about 2.4 h (extrapolated from 2 minutes of a run) |
+| leanXMSS | `2^16` leaves | NVIDIA RTX 3090 | `0.23` | 35 ms (256 keys in 9 s) |
+| VRF | `full` | NVIDIA RTX 3090, `cuda` | `0.23` | 5.3 s |
+| VRF | `full` | NVIDIA RTX 3090, `opencl` | `0.23` | 5.1 s |
+| VRF | `full` | Apple M1, `metal` | `0.23` | 90 s |
+| VRF | `full` | 32 threads of an Intel i9-14900K, no GPU | `0.23` | 2.5 min |
+| VRF | `2^20` slots | NVIDIA RTX 3090 | `0.23` | 10 to 30 ms |
+| VRF | `2^20` slots | 32 threads of an Intel i9-14900K, no GPU | `0.23` | 40 ms |
 
-A whole run for 256 validators with `--xmss-leaves=0:65535 --vrf-slots=0:1048575` takes 10 s on the i9-14900K with the RTX 3090, and 38 s on the i9-14900K alone, where it is the time of the leanXMSS keys.
+A whole run for 256 validators with `--xmss-leaves=0:65535 --vrf-slots=0:1048575` takes 11 s on an Apple M5 Max with `metal` and 32 s without a GPU (`0.24`). With `0.23` it took 10 s on the i9-14900K with the RTX 3090, and 38 s on the i9-14900K alone, where it is the time of the leanXMSS keys.
 
-A full leanXMSS key is `2^32` one-time keys of 237 hashes each. Keys over the full range for a large network are a matter of GPU time, about 9 minutes per account and RTX 3090, and of storage: the tree caches of 10,000 accounts are 703 GiB.
+A full leanXMSS key is `2^32` one-time keys of 266 Keccak permutations each. Keys over the full range for a large network are a matter of GPU time, about 9 minutes per account and RTX 3090 with `0.23`, and of storage: the tree caches of 10,000 accounts are 781 GiB.
 
 With a GPU, both kinds of keys are hashed on it in turn, the leanXMSS keys of a small range four at a time, while the CPU checks the nodes of the GPU. Without one, leanVM builds the leanXMSS keys `--max-parallel` at a time, one core each, and then the VRF keys are hashed one after the other, each on all cores.
 
@@ -379,7 +386,7 @@ The first leaf signs the proof of possession and nothing else: a leaf that signs
 The keys come from one of two places:
 
 - `--keys-loc`, the `--out-loc` of a [`pq-keys`](#pq-keys) run for these accounts: the leanXMSS key is loaded from its tree cache in `<name>.xmss`, which leanVM checks against the seed and the public key, and the VRF root is read from `<name>.bin`. Nothing is built, the ranges are those of `<name>.json`, and `--xmss-leaves` and `--vrf-slots` are only compared with them when given. This is the way to register keys over large ranges, and the only way for keys over all leaves. It needs the tree caches (`pq-keys --xmss-cache`, the default).
-- Without `--keys-loc`, the leanXMSS key is built by leanVM over `--xmss-leaves` and the VRF key hashed on the CPU over `--vrf-slots`, for every account: 23 s per account for `2^20` leaves.
+- Without `--keys-loc`, the leanXMSS key is built by leanVM over `--xmss-leaves` and the VRF key hashed on the CPU over `--vrf-slots`, for every account: 20 s per account for `2^20` leaves on an Apple M5 Max.
 
 ```
 Create the EIP-8483 post-quantum registration requests of a range of accounts: the leanXMSS public key, the VRF data of validators, the proof of possession and the calldata for the registration contract. 1 json-encoded entry per line.
@@ -520,9 +527,9 @@ docker run --rm --gpus all -v "$PWD/pq_keys:/data" ghcr.io/ethpandaops/eth2-val-
 
 ### Platform status
 
-- CUDA and OpenCL are verified on Linux with an NVIDIA GPU. OpenCL also runs on pocl (CPU) in CI.
-- OpenCL has not yet been run on AMD or Intel GPUs.
-- Metal is verified on an Apple M1.
+- CUDA and OpenCL were verified on Linux with an NVIDIA GPU with the kernels of leanVM `0.23`. The kernels of `0.24` have not been run on an NVIDIA GPU yet. OpenCL also runs on pocl (CPU) in CI.
+- OpenCL has not yet been run on AMD or Intel GPUs. With `ETH2_VAL_TOOLS_OPENCL_DARWIN=1` it runs on Apple's OpenCL, where the kernels of `0.24` are verified on an Apple M5 Max.
+- Metal is verified on an Apple M1 (`0.23`) and an Apple M5 Max (`0.24`).
 - The Windows paths of CUDA and OpenCL compile, but have not been run on real hardware.
 
 Run `devices --selftest` first on any of the unverified platforms, and please report the result.
