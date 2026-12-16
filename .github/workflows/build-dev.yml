@@ -141,3 +141,5 @@ jobs:
       docker_repository: "ghcr.io/ethpandaops/eth2-val-tools"
       docker_tag_prefix: ${{needs.prinfo.outputs.docker_tag}}
       additional_tags: "${{needs.prinfo.outputs.docker_tag}} ${{needs.prinfo.outputs.docker_tag}}-latest"
+    secrets:
+      IMAGE_MIRROR_URL: ${{ secrets.IMAGE_MIRROR_URL }}

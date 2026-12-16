@@ -50,6 +50,10 @@ on:
         default: ''
         required: false
         type: string
+    secrets:
+      IMAGE_MIRROR_URL:
+        description: 'Image mirror URL (IMAGE_MIRROR_URL organization secret)'
+        required: false
 
 permissions:
   contents: read
@@ -382,9 +386,10 @@ jobs:
           "$REPOSITORY@$ARM64_DIGEST"
         digest=$(jq -er '."containerimage.descriptor".digest' "$RUNNER_TEMP/manifest.json")
         echo "digest=$digest" >> "$GITHUB_OUTPUT"
-    - name: Attest multiarch docker manifest
-      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+    - name: Attest and mirror multiarch docker manifest to Docker Hub
+      uses: ethpandaops/actions/mirror-image@3e59f5547f9e142ab0a0051f91e804fe580da986
       with:
-        subject-name: ${{ inputs.docker_repository }}
-        subject-digest: ${{ steps.manifest.outputs.digest }}
-        push-to-registry: true
+        tags: ${{ inputs.docker_tag_prefix }}-${{ steps.vars.outputs.sha_short }} ${{ inputs.additional_tags }}
+        digest: ${{ steps.manifest.outputs.digest }}
+        attest-platforms: "false"
+        mirror-url: ${{ secrets.IMAGE_MIRROR_URL }}
