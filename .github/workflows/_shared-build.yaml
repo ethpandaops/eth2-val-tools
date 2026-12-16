@@ -267,7 +267,7 @@ jobs:
       env:
         REPOSITORY: ${{ inputs.docker_repository }}
       run: |
-        docker buildx build "$RUNNER_TEMP/image" --file Dockerfile-stub --platform=linux/amd64 \
+        docker buildx build "$RUNNER_TEMP/image" --file Dockerfile-stub --platform=linux/amd64 --provenance=false \
           --output "type=image,name=$REPOSITORY,push-by-digest=true,name-canonical=true,push=true" \
           --metadata-file "$RUNNER_TEMP/build.json"
         digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/build.json")
@@ -329,7 +329,7 @@ jobs:
       env:
         REPOSITORY: ${{ inputs.docker_repository }}
       run: |
-        docker buildx build "$RUNNER_TEMP/image" --file Dockerfile-stub --platform=linux/arm64 \
+        docker buildx build "$RUNNER_TEMP/image" --file Dockerfile-stub --platform=linux/arm64 --provenance=false \
           --output "type=image,name=$REPOSITORY,push-by-digest=true,name-canonical=true,push=true" \
           --metadata-file "$RUNNER_TEMP/build.json"
         digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/build.json")
