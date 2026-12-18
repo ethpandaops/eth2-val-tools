@@ -339,7 +339,7 @@ func TestPQKeysCommand(t *testing.T) {
 		require.Len(t, gpuKeys, 2*keygen.KeyRecordSize)
 		require.Len(t, gpuStates, 2*stateSize)
 		assert.Len(t, requireFile(t, gpuBase+".xmss"), 2*xmss.CacheSize(testLeaves))
-		assert.Equal(t, `{"leanvm":"0.24","xmss_leaves":"0:15","vrf_slots":"0:262144"}`+"\n",
+		assert.Equal(t, `{"leanvm":"0.25","xmss_leaves":"0:15","vrf_slots":"0:262144"}`+"\n",
 			string(requireFile(t, gpuBase+".json")))
 		assert.NoDirExists(t, filepath.Join(gpuOut, "keys"))
 
@@ -442,7 +442,7 @@ func TestPQKeysCommandXMSSOnGPU(t *testing.T) {
 
 	gpuKeys := requireFile(t, gpuBase+".bin")
 	require.Len(t, gpuKeys, 3*keygen.KeyRecordSize)
-	assert.Equal(t, `{"leanvm":"0.24","xmss_leaves":"1000:3100"}`+"\n", string(requireFile(t, gpuBase+".json")))
+	assert.Equal(t, `{"leanvm":"0.25","xmss_leaves":"1000:3100"}`+"\n", string(requireFile(t, gpuBase+".json")))
 
 	keystores, err := filepath.Glob(filepath.Join(gpuOut, "keys", "*", "voting-keystore.json"))
 	require.NoError(t, err)
@@ -535,7 +535,7 @@ func TestPQKeysCommandWithoutVRF(t *testing.T) {
 			assert.NotEqual(t, make([]byte, 40), keys[:40])
 			assert.Equal(t, make([]byte, 40), keys[40:], "no VRF root")
 			assert.NoFileExists(t, base+".vrf")
-			assert.Equal(t, `{"leanvm":"0.24","xmss_leaves":"0:15"}`+"\n", string(requireFile(t, base+".json")))
+			assert.Equal(t, `{"leanvm":"0.25","xmss_leaves":"0:15"}`+"\n", string(requireFile(t, base+".json")))
 
 			if c.caches > 0 {
 				assert.Len(t, requireFile(t, base+".xmss"), c.caches*xmss.CacheSize(testLeaves))

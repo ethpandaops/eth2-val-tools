@@ -68,7 +68,7 @@ type Node = [NodeSize]byte
 
 // Key is what is stored of the leanXMSS key of a seed over a range of leaves.
 type Key struct {
-	// PublicKey is the root of the tree, then the public parameter.
+	// PublicKey is the public parameter, then the root of the tree (P || root).
 	PublicKey [PublicKeySize]byte
 	// Cache is the tree cache of the key as leanVM's CacheBytes encodes it, CacheSize
 	// bytes: the first and the last leaf of the range, 4 little-endian bytes each,
@@ -349,8 +349,8 @@ func (t *Tree) Key(nodes []Node) (Key, error) {
 
 	key := Key{Cache: cache}
 
-	copy(key.PublicKey[:], level[0][:])
-	copy(key.PublicKey[NodeSize:], t.param[:])
+	copy(key.PublicKey[:], t.param[:])
+	copy(key.PublicKey[NodeSize:], level[0][:])
 
 	return key, nil
 }

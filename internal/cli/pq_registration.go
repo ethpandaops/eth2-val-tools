@@ -22,30 +22,32 @@ const keysLocFlag = "keys-loc"
 
 // pqRegistrationOptions are the flags of the pq-registration command.
 type pqRegistrationOptions struct {
-	accounts    accountRange
-	mnemonic    string
-	passphrase  string
-	blsMnemonic string
-	chainID     uint64
-	role        string
-	xmssLeaves  string
-	vrfSlots    string
-	keysLoc     string
-	maxParallel int
-	asJSONList  bool
+	accounts       accountRange
+	mnemonic       string
+	passphrase     string
+	blsMnemonic    string
+	chainID        uint64
+	role           string
+	xmssLeaves     string
+	vrfSlots       string
+	keysLoc        string
+	sweepThreshold uint16
+	maxParallel    int
+	asJSONList     bool
 }
 
 // pqRegistrationOutput is one line of pq-registration output. Builders have no VRF data.
 type pqRegistrationOutput struct {
-	Account    uint64 `json:"account"`
-	Path       string `json:"path"`
-	BLSPubkey  string `json:"bls_pubkey"`
-	XMSSPubkey string `json:"xmss_pubkey"`
-	VRFData    string `json:"vrf_data,omitempty"`
-	PQData     string `json:"pq_data"`
-	LeafIndex  uint32 `json:"leaf_index"`
-	Signature  string `json:"signature"`
-	Calldata   string `json:"calldata"`
+	Account        uint64  `json:"account"`
+	Path           string  `json:"path"`
+	BLSPubkey      string  `json:"bls_pubkey"`
+	XMSSPubkey     string  `json:"xmss_pubkey"`
+	VRFData        string  `json:"vrf_data,omitempty"`
+	PQData         string  `json:"pq_data"`
+	SweepThreshold *uint16 `json:"sweep_threshold,omitempty"`
+	LeafIndex      uint32  `json:"leaf_index"`
+	Signature      string  `json:"signature"`
+	Calldata       string  `json:"calldata"`
 }
 
 // newPQRegistrationCmd creates the pq-registration command, which prints the EIP-8483
@@ -91,6 +93,8 @@ func newPQRegistrationCmd(log logrus.FieldLogger) *cobra.Command {
 			"range. Not needed with --"+keysLocFlag+".")
 	flags.StringVar(&opts.vrfSlots, vrfSlotsFlag, "",
 		vrfSlotsUsage+" Not needed with --"+keysLocFlag+".")
+	flags.Uint16Var(&opts.sweepThreshold, "sweep-threshold", 0,
+		"Little-endian sweep threshold encoded in validator registration calldata (unused for builders).")
 	registerMaxParallel(flags, &opts.maxParallel)
 	flags.BoolVar(&opts.asJSONList, "as-json-list", false, asJSONListUsage)
 
@@ -288,7 +292,7 @@ func (o *pqRegistrationOptions) request(
 		}
 	}
 
-	request, err := registration.New(o.chainID, blsKey.Pubkey, key, vrfData)
+	request, err := registration.New(o.chainID, blsKey.Pubkey, key, vrfData, o.sweepThreshold)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build the registration of account %d: %w", account, err)
 	}
@@ -305,7 +309,9 @@ func (o *pqRegistrationOptions) request(
 	}
 
 	if vrfData != nil {
+		sweep := request.SweepThreshold
 		entry.VRFData = hexPrefix + hex.EncodeToString(vrfData)
+		entry.SweepThreshold = &sweep
 	}
 
 	return entry, nil

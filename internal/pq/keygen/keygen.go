@@ -55,7 +55,7 @@ const (
 
 	// LeanVM is the release of leanVM whose keys the files hold, as the parameters
 	// file names it.
-	LeanVM = "0.24"
+	LeanVM = "0.25"
 	// leanVMUnnamed is the release of the keys of a parameters file that names none.
 	leanVMUnnamed = "0.23"
 )

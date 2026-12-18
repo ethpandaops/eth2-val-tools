@@ -128,12 +128,12 @@ func TestStored(t *testing.T) {
 			want   string
 		}{
 			{"not json", "{", true, "failed to decode "},
-			{"leanVM 0.23", `{"xmss_leaves":"0:15"}`, true, "is of keys of leanVM 0.23, which are not those of leanVM 0.24"},
-			{"another leanVM", `{"leanvm":"0.25","xmss_leaves":"0:15"}`, true, "is of keys of leanVM 0.25"},
-			{"no leaves", `{"leanvm":"0.24"}`, true, "bad leanXMSS leaves in "},
-			{"reversed leaves", `{"leanvm":"0.24","xmss_leaves":"2:1"}`, true, "bad leanXMSS leaves in "},
-			{"bad slots", `{"leanvm":"0.24","xmss_leaves":"0:15","vrf_slots":"x"}`, true, "bad VRF slots in "},
-			{"no key file", `{"leanvm":"0.24","xmss_leaves":"0:15"}`, false, "-1-validator.bin: "},
+			{"leanVM 0.23", `{"xmss_leaves":"0:15"}`, true, "is of keys of leanVM 0.23, which are not those of leanVM 0.25"},
+			{"another leanVM", `{"leanvm":"0.24","xmss_leaves":"0:15"}`, true, "is of keys of leanVM 0.24"},
+			{"no leaves", `{"leanvm":"0.25"}`, true, "bad leanXMSS leaves in "},
+			{"reversed leaves", `{"leanvm":"0.25","xmss_leaves":"2:1"}`, true, "bad leanXMSS leaves in "},
+			{"bad slots", `{"leanvm":"0.25","xmss_leaves":"0:15","vrf_slots":"x"}`, true, "bad VRF slots in "},
+			{"no key file", `{"leanvm":"0.25","xmss_leaves":"0:15"}`, false, "-1-validator.bin: "},
 		}
 
 		for _, tt := range tests {
@@ -159,7 +159,7 @@ func TestStored(t *testing.T) {
 		base := filepath.Join(dir, testFingerprint+"-1-validator")
 
 		require.NoError(t, os.WriteFile(base+".json",
-			[]byte(`{"leanvm":"0.24","xmss_leaves":"full","vrf_slots":"5:9"}`), 0o644))
+			[]byte(`{"leanvm":"0.25","xmss_leaves":"full","vrf_slots":"5:9"}`), 0o644))
 		require.NoError(t, os.WriteFile(base+".bin", nil, 0o644))
 
 		stored, err := OpenStored(dir, testSeed(), 1, erc8517.RoleValidator)

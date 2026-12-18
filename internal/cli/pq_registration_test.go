@@ -93,13 +93,16 @@ func TestPQRegistrationCommand(t *testing.T) {
 		require.Len(t, signature, xmss.SignatureSize)
 
 		assert.EqualValues(t, 0, entry.LeafIndex)
+		require.NotNil(t, entry.SweepThreshold)
+		assert.EqualValues(t, 0, *entry.SweepThreshold)
 
 		calldata := unhex(t, entry.Calldata)
-		require.Len(t, calldata, 2392)
+		require.Len(t, calldata, 2394)
 		assert.Equal(t, blsKey.Pubkey[:], calldata[:48])
 		assert.Equal(t, unhex(t, entry.PQData), calldata[48:128])
-		assert.Equal(t, []byte{0, 0, 0, 0}, calldata[128:132])
-		assert.Equal(t, signature[4:], calldata[132:])
+		assert.Equal(t, []byte{0, 0}, calldata[128:130])
+		assert.Equal(t, []byte{0, 0, 0, 0}, calldata[130:134])
+		assert.Equal(t, signature, calldata[130:])
 
 		message := registration.Message(testChainID, blsKey.Pubkey, [xmss.PublicKeySize]byte(pubkey))
 		require.NoError(t, xmss.Verify(
@@ -130,13 +133,16 @@ func TestPQRegistrationCommand(t *testing.T) {
 
 	t.Run("leaves from 1 on", func(t *testing.T) {
 		stdout, stderr, code := runCLI(t.Context(),
-			pqRegistrationArgs("--source-max", "1", "--xmss-leaves", "1:15")...)
+			pqRegistrationArgs("--source-max", "1", "--xmss-leaves", "1:15", "--sweep-threshold", "4660")...)
 		require.Equal(t, 0, code, stderr)
 
 		entry := parseRegistrations(t, stdout)[0]
 		assert.EqualValues(t, 1, entry.LeafIndex, "the proof is signed at the first leaf")
-		assert.Equal(t, []byte{0, 0, 0, 1}, unhex(t, entry.Calldata)[128:132])
-		assert.Equal(t, []byte{1, 0, 0, 0}, unhex(t, entry.Signature)[:4])
+		require.NotNil(t, entry.SweepThreshold)
+		assert.EqualValues(t, 0x1234, *entry.SweepThreshold)
+		assert.Equal(t, []byte{0x34, 0x12}, unhex(t, entry.Calldata)[128:130])
+		assert.Equal(t, []byte{0, 0, 0, 1}, unhex(t, entry.Calldata)[130:134])
+		assert.Equal(t, []byte{0, 0, 0, 1}, unhex(t, entry.Signature)[:4])
 	})
 
 	t.Run("bls mnemonic", func(t *testing.T) {
@@ -170,9 +176,11 @@ func TestPQRegistrationCommand(t *testing.T) {
 		assert.EqualValues(t, 3, entry.Account)
 		assert.Equal(t, erc8517.AccountPath(testChainID, erc8517.RoleBuilder, 3), entry.Path)
 		assert.Empty(t, entry.VRFData)
+		assert.Nil(t, entry.SweepThreshold)
 		assert.Equal(t, entry.XMSSPubkey, entry.PQData)
 		assert.Len(t, unhex(t, entry.Calldata), 2352)
 		assert.NotContains(t, stdout, "vrf_data")
+		assert.NotContains(t, stdout, "sweep_threshold")
 	})
 
 	t.Run("no accounts", func(t *testing.T) {
@@ -444,11 +452,11 @@ func TestPQRegistrationFlags(t *testing.T) {
 
 	for _, name := range []string{
 		"mnemonic", "passphrase", "bls-mnemonic", "chain-id", "role", "source-min", "source-max",
-		"xmss-leaves", "vrf-slots", "keys-loc", "max-parallel", "as-json-list",
+		"xmss-leaves", "vrf-slots", "keys-loc", "sweep-threshold", "max-parallel", "as-json-list",
 	} {
 		assert.Contains(t, flags, name)
 	}
 
-	assert.Len(t, flags, 12)
+	assert.Len(t, flags, 13)
 	assert.Equal(t, "validator", flags["role"].def)
 }

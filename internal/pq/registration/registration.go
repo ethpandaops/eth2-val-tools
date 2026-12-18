@@ -2,14 +2,14 @@
 // builder registers post-quantum material at the registration contracts: the request
 // data, and the leanXMSS proof of possession the contracts check.
 //
-// The calldata is the one the contracts of ethereum/sys-asm#62 take:
+// The calldata is the one the contracts of ethereum/sys-asm#63 (38c6ece0) take:
 //
-//	validator   bls_pubkey (48) | pq_data (80) | proof (2264)
+//	validator   bls_pubkey (48) | pq_data (80) | sweep_threshold (2, LE) | proof (2264)
 //	builder     bls_pubkey (48) | pq_data (40) | proof (2264)
 //	proof       BE32(leaf index) | the leanXMSS signature after its leaf index (2260)
 //
-// pq_data is the leanXMSS public key, followed for a validator by the root of its VRF
-// key.
+// pq_data is the leanXMSS public key (P || root), followed for a validator by the root of
+// its VRF key.
 package registration
 
 import (
@@ -27,6 +27,9 @@ const (
 	// VRFDataSize is the length in bytes of the VRF data of a validator request: the
 	// root of its VRF key.
 	VRFDataSize = 40
+	// SweepThresholdSize is the length in bytes of the little-endian sweep threshold
+	// carried by validator registration requests.
+	SweepThresholdSize = 2
 	// ProofSize is the length in bytes of the proof of possession in the calldata: the
 	// leaf index, 4 big-endian bytes, then the signature without its leaf index.
 	ProofSize = xmss.SignatureSize
@@ -75,13 +78,16 @@ func Message(
 type Request struct {
 	// BLSPubkey is the BLS public key of the validator or the builder.
 	BLSPubkey [BLSPubkeySize]byte
-	// PQData is the post-quantum material: the leanXMSS public key, followed for a
-	// validator by its VRF data.
+	// PQData is the post-quantum material: the leanXMSS public key (P || root),
+	// followed for a validator by its VRF data.
 	PQData []byte
+	// SweepThreshold is the little-endian sweep threshold of a validator request
+	// (unused for builders).
+	SweepThreshold uint16
 	// LeafIndex is the leaf the proof of possession is signed at.
 	LeafIndex uint32
 	// Signature is the proof of possession as leanVM encodes it, which starts with the
-	// leaf index, 4 little-endian bytes.
+	// leaf index, 4 big-endian bytes.
 	Signature [xmss.SignatureSize]byte
 }
 
@@ -97,13 +103,24 @@ func (r *Request) Proof() [ProofSize]byte {
 }
 
 // Calldata is the input of the call to the registration contract that adds the request:
-// bls_pubkey | pq_data | proof.
+// bls_pubkey | pq_data | sweep_threshold (validators only) | proof.
 func (r *Request) Calldata() []byte {
 	proof := r.Proof()
+	hasSweep := len(r.PQData) == xmss.PublicKeySize+VRFDataSize
 
-	out := make([]byte, 0, BLSPubkeySize+len(r.PQData)+ProofSize)
+	extra := 0
+	if hasSweep {
+		extra = SweepThresholdSize
+	}
+
+	out := make([]byte, 0, BLSPubkeySize+len(r.PQData)+extra+ProofSize)
 	out = append(out, r.BLSPubkey[:]...)
 	out = append(out, r.PQData...)
+
+	if hasSweep {
+		out = binary.LittleEndian.AppendUint16(out, r.SweepThreshold)
+	}
+
 	out = append(out, proof[:]...)
 
 	return out
@@ -111,10 +128,12 @@ func (r *Request) Calldata() []byte {
 
 // New signs the proof of possession with a leanXMSS key, at the first leaf of its range,
 // and builds the request. vrfData, VRFDataSize bytes, follows the public key in the
-// material of a validator, and is nil for a builder. The proof is verified before it is
+// material of a validator, and is nil for a builder. sweepThreshold is encoded in
+// validator calldata and ignored for builders. The proof is verified before it is
 // returned.
 func New(
-	chainID uint64, blsPubkey [BLSPubkeySize]byte, key *xmss.SecretKey, vrfData []byte,
+	chainID uint64, blsPubkey [BLSPubkeySize]byte, key *xmss.SecretKey,
+	vrfData []byte, sweepThreshold uint16,
 ) (*Request, error) {
 	leaf := key.Leaves().First
 
@@ -134,7 +153,7 @@ func New(
 		return nil, err
 	}
 
-	if signed := binary.LittleEndian.Uint32(signature[:]); signed != leaf {
+	if signed := binary.BigEndian.Uint32(signature[:]); signed != leaf {
 		return nil, fmt.Errorf("the proof of possession is signed at leaf %d, want %d", signed, leaf)
 	}
 
@@ -146,7 +165,17 @@ func New(
 	pqData = append(pqData, pubkey[:]...)
 	pqData = append(pqData, vrfData...)
 
-	return &Request{BLSPubkey: blsPubkey, PQData: pqData, LeafIndex: leaf, Signature: signature}, nil
+	if vrfData == nil {
+		sweepThreshold = 0
+	}
+
+	return &Request{
+		BLSPubkey:      blsPubkey,
+		PQData:         pqData,
+		SweepThreshold: sweepThreshold,
+		LeafIndex:      leaf,
+		Signature:      signature,
+	}, nil
 }
 
 func keccak256(data []byte) [32]byte {

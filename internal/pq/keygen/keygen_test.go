@@ -35,7 +35,7 @@ const (
 	testAccountSeed = "78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1"
 	testXMSSSeed    = "aa81fb7ad2abaadad451a643181480e0c96b3edbfd71a09aea5fe5032072227e"
 	testVRFSeed     = "e5048c4e07939596458c5b78ce63143c8ba44d228254ab5d8e8325349d740b42"
-	testPubkey      = "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06"
+	testPubkey      = "2800e8e0ff40c6fe75454b44d343a50f126e1d06a7bf79c61f70c4fa58f1ada34499a949a72a7b58"
 	testPath        = "m/5326/3600/1/0/0"
 
 	testFingerprint = "7f975911eaca7091"
@@ -46,7 +46,7 @@ const (
 	testStateSize = 40 + 8 + 16*40
 
 	// testParams is the parameters file of keys over testLeaves and testSlots.
-	testParams = `{"leanvm":"0.24","xmss_leaves":"0:15","vrf_slots":"0:255"}` + "\n"
+	testParams = `{"leanvm":"0.25","xmss_leaves":"0:15","vrf_slots":"0:255"}` + "\n"
 )
 
 // The ranges the keys of the tests are built over: small ones, built in no time.
@@ -643,7 +643,7 @@ func TestGenerateKeys(t *testing.T) {
 
 			res, err := gen.Run(ctx)
 			require.EqualError(t, err, oldBase+ext+" is there without "+oldBase+".json: its keys "+
-				"are not those of leanVM 0.24, written by an earlier version of this tool, "+
+				"are not those of leanVM 0.25, written by an earlier version of this tool, "+
 				"use another output directory")
 			assert.Nil(t, res)
 
@@ -668,7 +668,7 @@ func TestGenerateKeys(t *testing.T) {
 
 		res, err := gen.Run(ctx)
 		require.EqualError(t, err, oldBase+".json is of keys of leanVM 0.23, which are not those "+
-			"of leanVM 0.24: make the keys again in another output directory")
+			"of leanVM 0.25: make the keys again in another output directory")
 		assert.Nil(t, res)
 
 		assert.Equal(t, oldParams, string(readFile(t, oldBase+".json")))
@@ -708,7 +708,7 @@ func TestGenerateKeys(t *testing.T) {
 		assert.NotEqual(t, keys[:40], builderKeys[:40])
 
 		// The parameters of builders have no slots.
-		assert.Equal(t, `{"leanvm":"0.24","xmss_leaves":"0:15"}`+"\n", string(readFile(t, builderBase+".json")))
+		assert.Equal(t, `{"leanvm":"0.25","xmss_leaves":"0:15"}`+"\n", string(readFile(t, builderBase+".json")))
 
 		assert.NoDirExists(t, filepath.Join(out, "keys", "0x"+hex.EncodeToString(builderKeys[:40])))
 		assert.Equal(t, []string{"leanXMSS public key 1/1"}, messages(hook, ""))
