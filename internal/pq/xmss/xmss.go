@@ -18,8 +18,8 @@ import (
 )
 
 const (
-	// PublicKeySize is the length in bytes of a leanXMSS public key: the root of its
-	// tree and its public parameter, 20 bytes each.
+	// PublicKeySize is the length in bytes of a leanXMSS public key: its public parameter
+	// and the root of its tree (P || root), 20 bytes each.
 	PublicKeySize = 40
 	// MessageSize is the length in bytes of the message a leanXMSS key signs.
 	MessageSize = 40

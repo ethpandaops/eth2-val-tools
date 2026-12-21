@@ -13,11 +13,11 @@ import (
 )
 
 // The xmss seed of account m/5326/3600/1/0/0 of the ERC-8517 seed vectors and its
-// leanXMSS public key over the leaves 0 to 15, as leanVM 0.23.0-beta.3 builds it: a
+// leanXMSS public key over the leaves 0 to 15, as leanVM 0.25.0 builds it: a
 // build without cgo checks the tree against leanVM with it.
 const (
 	vectorSeed   = "aa81fb7ad2abaadad451a643181480e0c96b3edbfd71a09aea5fe5032072227e"
-	vectorPubkey = "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06"
+	vectorPubkey = "2800e8e0ff40c6fe75454b44d343a50f126e1d06a7bf79c61f70c4fa58f1ada34499a949a72a7b58"
 )
 
 func vectorTree(t *testing.T, leaves pq.Range) *Tree {
@@ -39,7 +39,7 @@ func TestComputeKeyVector(t *testing.T) {
 	key, err := ComputeKey(t.Context(), tree.seed, leaves)
 	require.NoError(t, err)
 	assert.Equal(t, vectorPubkey, hex.EncodeToString(key.PublicKey[:]))
-	assert.Equal(t, tree.param[:], key.PublicKey[NodeSize:], "the public parameter")
+	assert.Equal(t, tree.param[:], key.PublicKey[:NodeSize], "the public parameter")
 	require.Len(t, key.Cache, CacheSize(leaves))
 	assert.Equal(t, []byte{0, 0, 0, 0, 15, 0, 0, 0}, key.Cache[:8])
 
