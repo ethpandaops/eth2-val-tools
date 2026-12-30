@@ -38,9 +38,23 @@ type Data struct {
 	WithdrawalCredentials string `json:"withdrawal_credentials"`
 }
 
+// DomainType is the domain type a deposit with the given withdrawal credentials is
+// signed under: DOMAIN_BUILDER_DEPOSIT for builder credentials, which the consensus spec
+// checks in is_valid_builder_deposit_signature, and DOMAIN_DEPOSIT for all others. The
+// two domains keep a validator deposit from being replayed as a builder deposit and the
+// other way around.
+func DomainType(credentials [32]byte) phase0.DomainType {
+	if CredentialType(credentials[0]) == CredentialBuilder {
+		return signing.DomainBuilderDeposit
+	}
+
+	return signing.DomainDeposit
+}
+
 // Build signs a deposit of amountGwei for the validator signing key with the given
-// withdrawal credentials. The deposit domain is computed from forkVersion and a zero
-// genesis validators root, as the consensus spec defines it for deposits.
+// withdrawal credentials. The deposit domain is computed from the DomainType of the
+// credentials, forkVersion and a zero genesis validators root, as the consensus spec
+// defines it for deposits.
 func Build(
 	key *blskey.Key,
 	credentials [32]byte,
@@ -63,7 +77,7 @@ func Build(
 		return nil, fmt.Errorf("failed to hash deposit message: %w", err)
 	}
 
-	domain, err := signing.ComputeDomain(signing.DomainDeposit, forkVersion, phase0.Root{})
+	domain, err := signing.ComputeDomain(DomainType(credentials), forkVersion, phase0.Root{})
 	if err != nil {
 		return nil, fmt.Errorf("failed to compute deposit domain: %w", err)
 	}

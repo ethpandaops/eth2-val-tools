@@ -15,6 +15,8 @@ var (
 	DomainDeposit = phase0.DomainType{0x03, 0x00, 0x00, 0x00}
 	// DomainBLSToExecutionChange is DOMAIN_BLS_TO_EXECUTION_CHANGE.
 	DomainBLSToExecutionChange = phase0.DomainType{0x0a, 0x00, 0x00, 0x00}
+	// DomainBuilderDeposit is DOMAIN_BUILDER_DEPOSIT of ePBS (EIP-7732).
+	DomainBuilderDeposit = phase0.DomainType{0x0e, 0x00, 0x00, 0x00}
 )
 
 // domainTypeLength is the number of leading domain bytes taken by the domain type; the
