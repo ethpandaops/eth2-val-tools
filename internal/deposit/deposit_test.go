@@ -72,7 +72,9 @@ func goldenCredentials(t *testing.T, seed []byte, typ CredentialType, account ui
 }
 
 // TestBuildGolden proves that deposit data built on go-eth2-client and dynamic-ssz is
-// byte-identical to what the old zrnt-based tool printed.
+// byte-identical to what the old zrnt-based tool printed. The 0xb0 file is not from the
+// old tool, which signed builder deposits under DOMAIN_DEPOSIT: it pins the output under
+// DOMAIN_BUILDER_DEPOSIT, whose signatures TestBuildSignature checks.
 func TestBuildGolden(t *testing.T) {
 	tests := []struct {
 		file   string
@@ -168,11 +170,29 @@ func TestBuildSignature(t *testing.T) {
 		typ         CredentialType
 		amount      uint64
 		forkVersion phase0.Version
+		domain      phase0.DomainType
+		otherDomain phase0.DomainType
 	}{
-		{typ: CredentialBLS, amount: DefaultAmountGwei, forkVersion: goldenForkVersion},
-		{typ: CredentialExecution, amount: DefaultAmountGwei, forkVersion: phase0.Version{}},
-		{typ: CredentialCompounding, amount: 2_048_000_000_000, forkVersion: goldenForkVersion},
-		{typ: CredentialBuilder, amount: 1, forkVersion: phase0.Version{0xde, 0xad, 0xbe, 0xef}},
+		{
+			typ: CredentialBLS, amount: DefaultAmountGwei, forkVersion: goldenForkVersion,
+			domain: domainDeposit, otherDomain: domainBuilderDeposit,
+		},
+		{
+			typ: CredentialExecution, amount: DefaultAmountGwei, forkVersion: phase0.Version{},
+			domain: domainDeposit, otherDomain: domainBuilderDeposit,
+		},
+		{
+			typ: CredentialCompounding, amount: 2_048_000_000_000, forkVersion: goldenForkVersion,
+			domain: domainDeposit, otherDomain: domainBuilderDeposit,
+		},
+		{
+			typ: CredentialBuilder, amount: 1, forkVersion: phase0.Version{0xde, 0xad, 0xbe, 0xef},
+			domain: domainBuilderDeposit, otherDomain: domainDeposit,
+		},
+		{
+			typ: CredentialBuilder, amount: DefaultAmountGwei, forkVersion: goldenForkVersion,
+			domain: domainBuilderDeposit, otherDomain: domainDeposit,
+		},
 	}
 
 	seed := testSeed(t)
@@ -208,11 +228,17 @@ func TestBuildSignature(t *testing.T) {
 			messageRoot, err := message.HashTreeRoot()
 			require.NoError(t, err)
 
-			signingRoot := depositSigningRoot(t, messageRoot, tt.forkVersion)
+			signingRoot := depositSigningRoot(t, tt.domain, messageRoot, tt.forkVersion)
 			assert.True(t, blsu.Verify(&pubkey, signingRoot[:], &sig))
 
 			// The fork version is part of the signed domain.
-			otherRoot := depositSigningRoot(t, messageRoot, phase0.Version{0xff, 0xff, 0xff, 0xff})
+			otherRoot := depositSigningRoot(t, tt.domain, messageRoot,
+				phase0.Version{0xff, 0xff, 0xff, 0xff})
+			assert.False(t, blsu.Verify(&pubkey, otherRoot[:], &sig))
+
+			// And so is the domain type: a builder deposit is no validator deposit,
+			// and a validator deposit no builder deposit.
+			otherRoot = depositSigningRoot(t, tt.otherDomain, messageRoot, tt.forkVersion)
 			assert.False(t, blsu.Verify(&pubkey, otherRoot[:], &sig))
 
 			signed := &phase0.DepositData{
@@ -229,12 +255,43 @@ func TestBuildSignature(t *testing.T) {
 	}
 }
 
-func depositSigningRoot(t *testing.T, messageRoot [32]byte, forkVersion phase0.Version) phase0.Root {
+// The domain types of the consensus spec, written out here and not taken from the
+// signing package: DOMAIN_DEPOSIT and, for builders, DOMAIN_BUILDER_DEPOSIT.
+var (
+	domainDeposit        = phase0.DomainType{0x03, 0x00, 0x00, 0x00}
+	domainBuilderDeposit = phase0.DomainType{0x0e, 0x00, 0x00, 0x00}
+)
+
+func TestDomainType(t *testing.T) {
+	tests := []struct {
+		prefix byte
+		want   phase0.DomainType
+	}{
+		{prefix: 0x00, want: domainDeposit},
+		{prefix: 0x01, want: domainDeposit},
+		{prefix: 0x02, want: domainDeposit},
+		{prefix: 0x0b, want: domainDeposit},
+		{prefix: 0xb0, want: domainBuilderDeposit},
+	}
+
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("0x%02x", tt.prefix), func(t *testing.T) {
+			// Only the prefix counts, not the rest of the credentials.
+			credentials := [32]byte{tt.prefix, 0xb0, 31: 0xb0}
+
+			assert.Equal(t, tt.want, DomainType(credentials))
+		})
+	}
+}
+
+func depositSigningRoot(
+	t *testing.T, domainType phase0.DomainType, messageRoot [32]byte, forkVersion phase0.Version,
+) phase0.Root {
 	t.Helper()
 
 	// Deposits are valid across forks of one chain: the genesis validators root of
 	// the deposit domain is zero.
-	domain, err := signing.ComputeDomain(signing.DomainDeposit, forkVersion, phase0.Root{})
+	domain, err := signing.ComputeDomain(domainType, forkVersion, phase0.Root{})
 	require.NoError(t, err)
 
 	signingRoot, err := signing.SigningRoot(messageRoot, domain)

@@ -157,6 +157,8 @@ Flags:
 | `0x02` | Compounding | `--withdrawal-address` | Compounding validators (EIP-7251) |
 | `0xb0` | Builder | `--withdrawal-address` | Builders of ePBS (EIP-7732) |
 
+Deposits with `0xb0` credentials are signed under `DOMAIN_BUILDER_DEPOSIT` (`0x0e000000`), which is what `is_valid_builder_deposit_signature` of the Gloas consensus spec checks. All other deposits are signed under `DOMAIN_DEPOSIT` (`0x03000000`). A builder deposit is therefore not valid as a validator deposit, and the other way around.
+
 #### Examples
 
 Traditional BLS withdrawal credentials:
