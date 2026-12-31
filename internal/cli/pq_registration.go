@@ -94,7 +94,7 @@ func newPQRegistrationCmd(log logrus.FieldLogger) *cobra.Command {
 	flags.StringVar(&opts.vrfSlots, vrfSlotsFlag, "",
 		vrfSlotsUsage+" Not needed with --"+keysLocFlag+".")
 	flags.Uint16Var(&opts.sweepThreshold, "sweep-threshold", 0,
-		"Little-endian sweep threshold encoded in validator registration calldata (unused for builders).")
+		"Big-endian sweep threshold encoded in validator registration calldata (unused for builders).")
 	registerMaxParallel(flags, &opts.maxParallel)
 	flags.BoolVar(&opts.asJSONList, "as-json-list", false, asJSONListUsage)
 

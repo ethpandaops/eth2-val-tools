@@ -385,7 +385,7 @@ Keys over a small range are hashed on the CPU even with a GPU. A GPU hashes whol
 
 Creates the requests of [EIP-8483](https://eips.ethereum.org/EIPS/eip-8483), with which a validator or a builder registers its post-quantum material at the registration contracts. Needs a build with cgo.
 
-For every account it signs the proof of possession the contract checks with the leanXMSS key of the account: a leanXMSS signature at the first leaf of the range of the key of `keccak256(domain | uint256(chain_id) | bls_pubkey | xmss_pubkey) | 0^8`, with `domain = keccak256("leanXMSS registration proof of possession v1")`. The contract takes a proof at any leaf. The BLS public key is the signing key of the same account index of `--bls-mnemonic`, as [`pubkeys`](#pubkeys) lists it.
+For every account it signs the proof of possession the contract checks with the leanXMSS key of the account: a leanXMSS signature at the first leaf of the range of the key of `keccak256(domain | uint256(chain_id) | bls_pubkey | xmss_pubkey) | 0^8`, with `domain = keccak256("leanXMSS validator registration proof of possession v1")` for a validator and `keccak256("leanXMSS builder registration proof of possession v1")` for a builder. The contract takes a proof at any leaf. The BLS public key is the signing key of the same account index of `--bls-mnemonic`, as [`pubkeys`](#pubkeys) lists it.
 
 The first leaf signs the proof of possession and nothing else: a leaf that signs two different messages reveals the key. The same account on the same chain with the same BLS key always gives the same request, which is the same signature. A request for another BLS key is another message at that leaf: **never register one post-quantum key for two BLS keys.** The tool keeps no record of what a key has signed, and warns when `--bls-mnemonic` is given.
 
@@ -412,14 +412,14 @@ Flags:
       --role string           Role of the accounts: validator or builder. Builders register no VRF data. (default "validator")
       --source-max uint         Maximum account index in HD path range (excl.)
       --source-min uint         Minimum account index in HD path range (incl.)
-      --sweep-threshold uint16  Little-endian sweep threshold encoded in validator registration calldata (unused for builders).
+      --sweep-threshold uint16  Big-endian sweep threshold encoded in validator registration calldata (unused for builders).
       --vrf-slots string        Slots the VRF keys of validators are built over: first:last, both included, or full. The VRF root of an account depends on the range: use the range of the network. full is the key of the specification and hashes 2^32 slots per account. Not needed with --keys-loc.
       --xmss-leaves string      Leaves the leanXMSS keys are built over: first:last, both included, or full. The public key of an account depends on the range: use the range of the network. full is the key of the specification: minutes per account on a fast GPU, more than a day per account without one. The proof of possession is signed at the first leaf of the range. Not needed with --keys-loc.
 ```
 
-One JSON object per account is printed: `account`, `path`, `bls_pubkey`, `xmss_pubkey`, `vrf_data` (validators), `pq_data` (the 40-byte public key `P || root`, then for a validator the 40-byte VRF root), `sweep_threshold` (validators), `leaf_index`, `signature` (the leanXMSS signature as leanVM encodes it, which starts with the leaf index in 4 big-endian bytes) and `calldata`, which is `bls_pubkey | pq_data | LE16(sweep_threshold) | signature` for a validator (2394 bytes) and `bls_pubkey | pq_data | signature` for a builder (2352 bytes). The call is made from the withdrawal address of the validator, or the execution address of the builder, with the fee the contract asks for, a fixed 0.0005 ETH.
+One JSON object per account is printed: `account`, `path`, `bls_pubkey`, `xmss_pubkey`, `vrf_data` (validators), `pq_data` (the 40-byte public key `P || root`, then for a validator the 40-byte VRF root), `sweep_threshold` (validators), `leaf_index`, `signature` (the leanXMSS signature as leanVM encodes it, which starts with the leaf index in 4 big-endian bytes) and `calldata`, which is `bls_pubkey | pq_data | BE16(sweep_threshold) | signature` for a validator (2394 bytes) and `bls_pubkey | pq_data | signature` for a builder (2352 bytes). The call is made from the withdrawal address of the validator, or the execution address of the builder. The contract takes no fee and reverts when ETH is sent with the call.
 
-The layout is the one of the registration contracts of [ethereum/sys-asm#63](https://github.com/ethereum/sys-asm/pull/63) (`38c6ece0`). The tool makes no consolidation requests.
+The layout is the one of the registration contracts of [ethereum/sys-asm#64](https://github.com/ethereum/sys-asm/pull/64) (`6eedcea1`). hegota-devnet-1 has those of [ethereum/sys-asm#63](https://github.com/ethereum/sys-asm/pull/63) (`38c6ece0`) and needs the image `master-ad2996f`. Never use both versions for one post-quantum key: they sign different messages at the same leaf. The tool makes no consolidation requests.
 
 Example, the first 4 validators of a mnemonic on a devnet, with the keys of the `pq-keys` example:
 ```shell

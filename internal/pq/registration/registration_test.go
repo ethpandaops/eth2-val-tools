@@ -13,13 +13,15 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ethpandaops/eth2-val-tools/internal/pq"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq/erc8517"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/vrf"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/xmss"
 )
 
-// requestVector is testdata/sys_asm_63_request.json: the request with a real proof of
-// possession that the test of the validator registration contract sends
-// (ethereum/sys-asm#63 at 38c6ece0, test/PQRegistration.t.sol).
+// requestVector is testdata/sys_asm_64_<role>_request.json: the request with a real proof
+// of possession that the test of the registration contract of the role sends
+// (ethereum/sys-asm#64 at 6eedcea1, test/PQRegistration.t.sol). Builders have no VRF data
+// and no sweep threshold.
 type requestVector struct {
 	ChainID        string `json:"chainId"`
 	PopDomain      string `json:"popDomain"`
@@ -31,10 +33,10 @@ type requestVector struct {
 	Calldata       string `json:"calldata"`
 }
 
-func loadVector(t *testing.T) requestVector {
+func loadVector(t *testing.T, role erc8517.Role) requestVector {
 	t.Helper()
 
-	data, err := os.ReadFile("testdata/sys_asm_63_request.json")
+	data, err := os.ReadFile("testdata/sys_asm_64_" + role.String() + "_request.json")
 	require.NoError(t, err)
 
 	var vector requestVector
@@ -63,24 +65,30 @@ func chainID(t *testing.T, s string) uint64 {
 }
 
 func TestPopDomain(t *testing.T) {
-	vector := loadVector(t)
-	domain := PopDomain()
+	for _, role := range []erc8517.Role{erc8517.RoleValidator, erc8517.RoleBuilder} {
+		vector := loadVector(t, role)
+		domain := PopDomain(role)
 
-	assert.Equal(t, strings.TrimPrefix(vector.PopDomain, "0x"), hex.EncodeToString(domain[:]))
+		assert.Equal(t, strings.TrimPrefix(vector.PopDomain, "0x"), hex.EncodeToString(domain[:]))
+	}
 }
 
-// TestContractVector reads the request of the contract test as a Request, and checks its
-// proof of possession with leanVM.
+// TestContractVector reads the requests of the contract tests as a Request, and checks
+// their proofs of possession with leanVM.
 func TestContractVector(t *testing.T) {
-	vector := loadVector(t)
+	for _, role := range []erc8517.Role{erc8517.RoleValidator, erc8517.RoleBuilder} {
+		t.Run(role.String(), func(t *testing.T) { testContractVector(t, role) })
+	}
+}
+
+func testContractVector(t *testing.T, role erc8517.Role) {
+	vector := loadVector(t, role)
 	calldata := unhex(t, vector.Calldata)
 	bls := [BLSPubkeySize]byte(unhex(t, vector.BLSPubkey))
 	pubkey := [xmss.PublicKeySize]byte(unhex(t, vector.XMSSPubkey))
 	pqData := append(pubkey[:], unhex(t, vector.VRFData)...)
 
-	require.Len(t, calldata, BLSPubkeySize+xmss.PublicKeySize+VRFDataSize+SweepThresholdSize+ProofSize)
-
-	proof := calldata[BLSPubkeySize+len(pqData)+SweepThresholdSize:]
+	proof := calldata[len(calldata)-ProofSize:]
 
 	var signature [xmss.SignatureSize]byte
 	copy(signature[:], proof)
@@ -100,10 +108,10 @@ func TestContractVector(t *testing.T) {
 	}
 
 	id := chainID(t, vector.ChainID)
-	message := Message(id, bls, pubkey)
+	message := Message(id, role, bls, pubkey)
 
 	require.NoError(t, xmss.Verify(pubkey, message, signature))
-	require.Error(t, xmss.Verify(pubkey, Message(id+1, bls, pubkey), signature),
+	require.Error(t, xmss.Verify(pubkey, Message(id+1, role, bls, pubkey), signature),
 		"the proof is bound to the chain")
 
 	message[0] ^= 1
@@ -141,26 +149,33 @@ func TestNew(t *testing.T) {
 	assert.Equal(t, bls, request.BLSPubkey)
 	assert.Equal(t, append(pubkey[:], vrfData...), request.PQData)
 	assert.Equal(t, uint16(0x1234), request.SweepThreshold)
-	require.NoError(t, xmss.Verify(pubkey, Message(31337, bls, pubkey), request.Signature))
-	require.Error(t, xmss.Verify(pubkey, Message(31338, bls, pubkey), request.Signature),
+	require.NoError(t, xmss.Verify(pubkey,
+		Message(31337, erc8517.RoleValidator, bls, pubkey), request.Signature))
+	require.Error(t, xmss.Verify(pubkey,
+		Message(31338, erc8517.RoleValidator, bls, pubkey), request.Signature),
 		"the proof is bound to the chain")
+	require.Error(t, xmss.Verify(pubkey,
+		Message(31337, erc8517.RoleBuilder, bls, pubkey), request.Signature),
+		"the proof is bound to the role")
 
 	assert.Equal(t, leaves.First, request.LeafIndex)
 	assert.Equal(t, leaves.First, binary.BigEndian.Uint32(request.Signature[:]))
 
 	calldata := request.Calldata()
-	require.Len(t, calldata, 2394, "the validator request of ethereum/sys-asm#63")
+	require.Len(t, calldata, 2394, "the validator request of ethereum/sys-asm#64")
 	assert.Equal(t, bls[:], calldata[:48])
 	assert.Equal(t, request.PQData, calldata[48:128])
-	assert.Equal(t, []byte{0x34, 0x12}, calldata[128:130])
+	assert.Equal(t, []byte{0x12, 0x34}, calldata[128:130])
 	assert.Equal(t, leaves.First, binary.BigEndian.Uint32(calldata[130:]))
 	assert.Equal(t, request.Signature[:], calldata[130:])
 
 	builder, err := New(31337, bls, key, nil, 0x1234)
 	require.NoError(t, err)
-	require.Len(t, builder.Calldata(), 2352, "the builder request of ethereum/sys-asm#63")
+	require.Len(t, builder.Calldata(), 2352, "the builder request of ethereum/sys-asm#64")
 	assert.Equal(t, pubkey[:], builder.PQData)
 	assert.Zero(t, builder.SweepThreshold)
+	require.NoError(t, xmss.Verify(pubkey,
+		Message(31337, erc8517.RoleBuilder, bls, pubkey), builder.Signature))
 
 	again, err := New(31337, bls, key, vrfData, 0x1234)
 	require.NoError(t, err)

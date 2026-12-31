@@ -104,7 +104,8 @@ func TestPQRegistrationCommand(t *testing.T) {
 		assert.Equal(t, []byte{0, 0, 0, 0}, calldata[130:134])
 		assert.Equal(t, signature, calldata[130:])
 
-		message := registration.Message(testChainID, blsKey.Pubkey, [xmss.PublicKeySize]byte(pubkey))
+		message := registration.Message(testChainID, erc8517.RoleValidator, blsKey.Pubkey,
+			[xmss.PublicKeySize]byte(pubkey))
 		require.NoError(t, xmss.Verify(
 			[xmss.PublicKeySize]byte(pubkey), message, [xmss.SignatureSize]byte(signature)))
 	}
@@ -140,7 +141,7 @@ func TestPQRegistrationCommand(t *testing.T) {
 		assert.EqualValues(t, 1, entry.LeafIndex, "the proof is signed at the first leaf")
 		require.NotNil(t, entry.SweepThreshold)
 		assert.EqualValues(t, 0x1234, *entry.SweepThreshold)
-		assert.Equal(t, []byte{0x34, 0x12}, unhex(t, entry.Calldata)[128:130])
+		assert.Equal(t, []byte{0x12, 0x34}, unhex(t, entry.Calldata)[128:130])
 		assert.Equal(t, []byte{0, 0, 0, 1}, unhex(t, entry.Calldata)[130:134])
 		assert.Equal(t, []byte{0, 0, 0, 1}, unhex(t, entry.Signature)[:4])
 	})

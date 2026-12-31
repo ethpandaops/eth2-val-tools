@@ -2,9 +2,9 @@
 // builder registers post-quantum material at the registration contracts: the request
 // data, and the leanXMSS proof of possession the contracts check.
 //
-// The calldata is the one the contracts of ethereum/sys-asm#63 (38c6ece0) take:
+// The calldata is the one the contracts of ethereum/sys-asm#64 (6eedcea1) take:
 //
-//	validator   bls_pubkey (48) | pq_data (80) | sweep_threshold (2, LE) | proof (2264)
+//	validator   bls_pubkey (48) | pq_data (80) | sweep_threshold (2, BE) | proof (2264)
 //	builder     bls_pubkey (48) | pq_data (40) | proof (2264)
 //	proof       BE32(leaf index) | the leanXMSS signature after its leaf index (2260)
 //
@@ -18,6 +18,7 @@ import (
 
 	"golang.org/x/crypto/sha3"
 
+	"github.com/ethpandaops/eth2-val-tools/internal/pq/erc8517"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/xmss"
 )
 
@@ -27,23 +28,28 @@ const (
 	// VRFDataSize is the length in bytes of the VRF data of a validator request: the
 	// root of its VRF key.
 	VRFDataSize = 40
-	// SweepThresholdSize is the length in bytes of the little-endian sweep threshold
+	// SweepThresholdSize is the length in bytes of the big-endian sweep threshold
 	// carried by validator registration requests.
 	SweepThresholdSize = 2
 	// ProofSize is the length in bytes of the proof of possession in the calldata: the
 	// leaf index, 4 big-endian bytes, then the signature without its leaf index.
 	ProofSize = xmss.SignatureSize
 
-	leafIndexSize   = 4
-	popDomainString = "leanXMSS registration proof of possession v1"
-	chainIDBytes    = 32
-	hashBytes       = 32
+	leafIndexSize            = 4
+	validatorPopDomainString = "leanXMSS validator registration proof of possession v1"
+	builderPopDomainString   = "leanXMSS builder registration proof of possession v1"
+	chainIDBytes             = 32
+	hashBytes                = 32
 )
 
-// PopDomain is keccak256("leanXMSS registration proof of possession v1"), the domain of
-// the message a proof of possession signs.
-func PopDomain() [32]byte {
-	return keccak256([]byte(popDomainString))
+// PopDomain is keccak256 of the domain string of the role, the domain of the message a
+// proof of possession signs.
+func PopDomain(role erc8517.Role) [32]byte {
+	if role == erc8517.RoleBuilder {
+		return keccak256([]byte(builderPopDomainString))
+	}
+
+	return keccak256([]byte(validatorPopDomainString))
 }
 
 // Message is the message of the proof of possession that binds a leanXMSS public key to a
@@ -51,9 +57,10 @@ func PopDomain() [32]byte {
 //
 //	keccak256(PopDomain | uint256(chain_id) | bls_pubkey | xmss_pubkey) | 0^8
 func Message(
-	chainID uint64, blsPubkey [BLSPubkeySize]byte, xmssPubkey [xmss.PublicKeySize]byte,
+	chainID uint64, role erc8517.Role, blsPubkey [BLSPubkeySize]byte,
+	xmssPubkey [xmss.PublicKeySize]byte,
 ) [xmss.MessageSize]byte {
-	domain := PopDomain()
+	domain := PopDomain(role)
 
 	var chain [chainIDBytes]byte
 
@@ -81,7 +88,7 @@ type Request struct {
 	// PQData is the post-quantum material: the leanXMSS public key (P || root),
 	// followed for a validator by its VRF data.
 	PQData []byte
-	// SweepThreshold is the little-endian sweep threshold of a validator request
+	// SweepThreshold is the big-endian sweep threshold of a validator request
 	// (unused for builders).
 	SweepThreshold uint16
 	// LeafIndex is the leaf the proof of possession is signed at.
@@ -118,7 +125,7 @@ func (r *Request) Calldata() []byte {
 	out = append(out, r.PQData...)
 
 	if hasSweep {
-		out = binary.LittleEndian.AppendUint16(out, r.SweepThreshold)
+		out = binary.BigEndian.AppendUint16(out, r.SweepThreshold)
 	}
 
 	out = append(out, proof[:]...)
@@ -146,7 +153,13 @@ func New(
 		return nil, err
 	}
 
-	message := Message(chainID, blsPubkey, pubkey)
+	role := erc8517.RoleValidator
+	if vrfData == nil {
+		role = erc8517.RoleBuilder
+		sweepThreshold = 0
+	}
+
+	message := Message(chainID, role, blsPubkey, pubkey)
 
 	signature, err := key.Sign(message, leaf)
 	if err != nil {
@@ -164,10 +177,6 @@ func New(
 	pqData := make([]byte, 0, xmss.PublicKeySize+len(vrfData))
 	pqData = append(pqData, pubkey[:]...)
 	pqData = append(pqData, vrfData...)
-
-	if vrfData == nil {
-		sweepThreshold = 0
-	}
 
 	return &Request{
 		BLSPubkey:      blsPubkey,
