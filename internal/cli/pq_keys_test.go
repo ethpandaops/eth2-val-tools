@@ -234,7 +234,7 @@ func pqKeysBase(t *testing.T, out string, role erc8517.Role) string {
 	seed, err := mnemonic.Seed(testMnemonic, "")
 	require.NoError(t, err)
 
-	return filepath.Join(out, keygen.FileBase(seed, testChainID, role))
+	return filepath.Join(out, keygen.FileBase(seed, testChainID, role, 0))
 }
 
 func requireFile(t *testing.T, path string) []byte {
@@ -339,7 +339,7 @@ func TestPQKeysCommand(t *testing.T) {
 		require.Len(t, gpuKeys, 2*keygen.KeyRecordSize)
 		require.Len(t, gpuStates, 2*stateSize)
 		assert.Len(t, requireFile(t, gpuBase+".xmss"), 2*xmss.CacheSize(testLeaves))
-		assert.Equal(t, `{"leanvm":"0.25","xmss_leaves":"0:15","vrf_slots":"0:262144"}`+"\n",
+		assert.Equal(t, `{"generation":0,"leanvm":"0.27","xmss_leaves":"0:15","vrf_slots":"0:262144"}`+"\n",
 			string(requireFile(t, gpuBase+".json")))
 		assert.NoDirExists(t, filepath.Join(gpuOut, "keys"))
 
@@ -355,7 +355,7 @@ func TestPQKeysCommand(t *testing.T) {
 		seed, err := mnemonic.Seed(testMnemonic, "")
 		require.NoError(t, err)
 
-		seeds, err := erc8517.Derive(seed, testChainID, erc8517.RoleValidator, 1)
+		seeds, err := erc8517.Derive(seed, testChainID, erc8517.RoleValidator, 1, 0)
 		require.NoError(t, err)
 
 		want, err := vrf.ComputeKey(t.Context(), *seeds.VRF, testSlots)
@@ -414,8 +414,8 @@ func TestPQKeysCommandXMSSOnGPU(t *testing.T) {
 	requireLeanXMSS(t)
 
 	const (
-		// Two whole nodes between two nodes the range cuts.
-		leaves     = "1000:3100"
+		// Two whole cache nodes for each GPU job.
+		leaves     = "0:2047"
 		gpuHashing = `msg="hashing leanXMSS keys on the gpu (cuda:0 (reference a), cuda:1 (reference b))"`
 		cpuHashing = `msg="hashing leanXMSS keys on the cpu: no gpu in use"`
 	)
@@ -442,11 +442,11 @@ func TestPQKeysCommandXMSSOnGPU(t *testing.T) {
 
 	gpuKeys := requireFile(t, gpuBase+".bin")
 	require.Len(t, gpuKeys, 3*keygen.KeyRecordSize)
-	assert.Equal(t, `{"leanvm":"0.25","xmss_leaves":"1000:3100"}`+"\n", string(requireFile(t, gpuBase+".json")))
+	assert.Equal(t, `{"generation":0,"leanvm":"0.27","xmss_leaves":"0:2047"}`+"\n", string(requireFile(t, gpuBase+".json")))
 
 	keystores, err := filepath.Glob(filepath.Join(gpuOut, "keys", "*", "voting-keystore.json"))
 	require.NoError(t, err)
-	assert.Len(t, keystores, 3)
+	assert.Empty(t, keystores)
 
 	t.Run("the files of leanVM", func(t *testing.T) {
 		out := filepath.Join(t.TempDir(), "out")
@@ -488,7 +488,7 @@ func TestPQKeysCommandXMSSOnGPU(t *testing.T) {
 		assert.Empty(t, res.stdout)
 		assert.Contains(t, res.stderr, "\nfailed to generate post-quantum keys: "+
 			"failed to build the leanXMSS key of account 0 on cuda:0 (reference a): "+
-			"gpu hashed node 1 of level 10 to ")
+			"gpu hashed node 0 of level 10 to ")
 		f.cudaCounts.requireAllClosedOnce(t)
 	})
 }
@@ -507,7 +507,7 @@ func TestPQKeysCommandWithoutVRF(t *testing.T) {
 	}{
 		{
 			name: "builder", role: erc8517.RoleBuilder,
-			args: []string{"--role", "builder"}, keystores: 1, caches: 1,
+			args: []string{"--role", "builder"}, keystores: 0, caches: 1,
 		},
 		{
 			name: "validator without vrf", role: erc8517.RoleValidator,
@@ -535,7 +535,7 @@ func TestPQKeysCommandWithoutVRF(t *testing.T) {
 			assert.NotEqual(t, make([]byte, 40), keys[:40])
 			assert.Equal(t, make([]byte, 40), keys[40:], "no VRF root")
 			assert.NoFileExists(t, base+".vrf")
-			assert.Equal(t, `{"leanvm":"0.25","xmss_leaves":"0:15"}`+"\n", string(requireFile(t, base+".json")))
+			assert.Equal(t, `{"generation":0,"leanvm":"0.27","xmss_leaves":"0:15"}`+"\n", string(requireFile(t, base+".json")))
 
 			if c.caches > 0 {
 				assert.Len(t, requireFile(t, base+".xmss"), c.caches*xmss.CacheSize(testLeaves))
@@ -725,7 +725,7 @@ func TestPQKeysCommandErrors(t *testing.T) {
 		{
 			name:   "no leaves",
 			args:   []string{"--mnemonic", testMnemonic, "--chain-id", "1", "--source-max", "1"},
-			stderr: `required flag(s) "xmss-leaves" not set`,
+			stderr: `at least one of the flags in the group [xmss-leaves xmss-log-lifetime] is required`,
 		},
 		{
 			name: "no slots for validators",
@@ -733,8 +733,7 @@ func TestPQKeysCommandErrors(t *testing.T) {
 				"--mnemonic", testMnemonic, "--chain-id", "1", "--source-max", "1",
 				"--xmss-leaves", "0:15",
 			},
-			stderr: "--vrf-slots is not set: validators have a VRF key, give its slots or " +
-				"pass --vrf=false",
+			stderr: "validators need --vrf-slots or --vrf-log-lifetime unless --vrf=false",
 		},
 		{
 			name:   "leaves that are no range",
@@ -1114,8 +1113,12 @@ func TestPQKeysFlags(t *testing.T) {
 		"leanXMSS leaves and a range of VRF slots.", cmd.Short)
 
 	assert.Equal(t, map[string]flagSpec{
-		"mnemonic":   {"", "Mnemonic to derive the post-quantum seeds from."},
-		"passphrase": {"", "Optional BIP-39 passphrase of the mnemonic."},
+		"xmss-log-lifetime": {"", "ERC-8519 log lifetime `b` (0 through 32). Use the first 2^b leaves. Alternative to --xmss-leaves."},
+		"vrf-log-lifetime":  {"", "ERC-8519 log lifetime `b` (0 through 32). Use the first 2^b slots. Alternative to --vrf-slots."},
+		"generation":        {"0", generationUsage},
+		"devnet-pruning":    {"false", devnetPruningUsage},
+		"mnemonic":          {"", "Mnemonic to derive the post-quantum seeds from."},
+		"passphrase":        {"", "Optional BIP-39 passphrase of the mnemonic."},
 		"chain-id": {
 			"0",
 			"EIP-155 chain ID (DEPOSIT_CHAIN_ID) of the network the keys are used on, e.g. 1 " +
@@ -1134,23 +1137,23 @@ func TestPQKeysFlags(t *testing.T) {
 		"vrf": {
 			"true",
 			"Hash the VRF key of every validator, for its VRF root and its VRF cache. " +
-				"Disable to only get public keys and keystores.",
+				"Disable to generate validator public keys without keystores.",
 		},
 		"xmss-leaves": {
 			"",
-			"Leaves the leanXMSS keys are built over: first:last, both included, or full. " +
+			"Leaves the leanXMSS keys are built over: 0:last (2^b leaves), or full. " +
 				"The public key of an account depends on the range: use the range of the " +
-				"network. full is the key of the specification: minutes per account on a " +
+				"network. full uses the default lifetime: minutes per account on a " +
 				"fast GPU, more than a day per account without one.",
 		},
 		"vrf-slots": {
 			"",
 			"Slots the VRF keys of validators are built over: first:last, both included, " +
 				"or full. The VRF root of an account depends on the range: use the range of " +
-				"the network. full is the key of the specification and hashes 2^32 slots " +
+				"the network. full uses the default lifetime and hashes 2^32 slots " +
 				"per account.",
 		},
-		"keystores": {"true", "Write an ERC-8519 keystore and its password for every account."},
+		"keystores": {"true", "Write ERC-8519 keystores and passwords. Enabled for full trees and supported development ranges when pruning is enabled."},
 		"xmss-cache": {
 			"true",
 			"Write the leanXMSS tree cache of every account, which a validator client loads " +
@@ -1158,7 +1161,7 @@ func TestPQKeysFlags(t *testing.T) {
 		},
 		"max-parallel": {
 			strconv.Itoa(runtime.NumCPU()),
-			"Configure maximum number of worker routines deriving public keys.",
+			"Maximum number of accounts processed concurrently during CPU leanXMSS generation and keystore export.",
 		},
 		"gpu": {
 			"auto",

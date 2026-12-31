@@ -2,15 +2,8 @@ package keygen
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
-	"os"
-	"path/filepath"
 	"sync/atomic"
 
 	"github.com/sirupsen/logrus"
@@ -18,15 +11,12 @@ import (
 
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/erc8517"
-	"github.com/ethpandaops/eth2-val-tools/internal/pq/erc8519"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/xmss"
 )
 
 const (
 	// xmssProgressStep is the number of keys between two progress lines.
 	xmssProgressStep = 100
-	// passwordBytes is the entropy of a keystore password.
-	passwordBytes = 32
 	// cacheTailSize is the number of bytes at the end of a tree cache record that are
 	// read to tell whether the record was written: its last node.
 	cacheTailSize = xmss.NodeSize
@@ -46,7 +36,7 @@ const (
 )
 
 // xmssStage builds the leanXMSS key of every account of a config: it writes the
-// public key to the key file, and the tree cache and the keystore when asked for. An
+// public key to the key file, and the tree cache when asked for. An
 // account that has its public key, and its tree cache when asked for, is not built
 // again.
 //
@@ -135,9 +125,9 @@ func (s *xmssStage) runBuilders(ctx context.Context) error {
 }
 
 // generateOn makes sure the key of one account is stored, hashing it on builder when
-// it is not, and writes its keystore.
+// it is not.
 func (s *xmssStage) generateOn(ctx context.Context, builder xmss.Builder, account uint64) error {
-	accountSeed, err := erc8517.AccountSeed(s.cfg.Seed, s.cfg.ChainID, s.cfg.Role, account)
+	accountSeed, err := erc8517.AccountSeed(s.cfg.Seed, s.cfg.ChainID, s.cfg.Role, account, s.cfg.Generation)
 	if err != nil {
 		return err
 	}
@@ -193,13 +183,7 @@ func (s *xmssStage) generateOn(ctx context.Context, builder xmss.Builder, accoun
 		}
 	}
 
-	if !s.cfg.Keystores {
-		return nil
-	}
-
-	path := erc8517.AccountPath(s.cfg.ChainID, s.cfg.Role, account)
-
-	return writeKeystore(s.cfg.OutDir, accountSeed, pubkey, path)
+	return nil
 }
 
 // journaled reports whether the keys of the stage are continued after a stop: keys of
@@ -442,7 +426,7 @@ func isZero(data []byte) bool {
 // generate makes sure the key of one account is stored, building it when it is not,
 // and writes its keystore.
 func (s *xmssStage) generate(ctx context.Context, account uint64) error {
-	accountSeed, err := erc8517.AccountSeed(s.cfg.Seed, s.cfg.ChainID, s.cfg.Role, account)
+	accountSeed, err := erc8517.AccountSeed(s.cfg.Seed, s.cfg.ChainID, s.cfg.Role, account, s.cfg.Generation)
 	if err != nil {
 		return err
 	}
@@ -482,60 +466,5 @@ func (s *xmssStage) generate(ctx context.Context, account uint64) error {
 		}
 	}
 
-	if !s.cfg.Keystores {
-		return nil
-	}
-
-	path := erc8517.AccountPath(s.cfg.ChainID, s.cfg.Role, account)
-
-	return writeKeystore(s.cfg.OutDir, accountSeed, pubkey, path)
-}
-
-// writeKeystore encrypts an account seed with a new random password and writes
-// <outDir>/secrets/0x<pubkey> (the password) and then
-// <outDir>/keys/0x<pubkey>/voting-keystore.json. An account that has its keystore
-// file is left alone, so that the keystore and its password stay a pair across runs.
-// The secrets directory must exist.
-func writeKeystore(
-	outDir string, accountSeed [32]byte, pubkey [pubkeySize]byte, path string,
-) error {
-	pubHex := "0x" + hex.EncodeToString(pubkey[:])
-	keyDir := filepath.Join(outDir, keysDirName, pubHex)
-	keyPath := filepath.Join(keyDir, keystoreName)
-
-	if _, err := os.Stat(keyPath); err == nil {
-		return nil
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-
-	var entropy [passwordBytes]byte
-
-	if _, err := rand.Read(entropy[:]); err != nil {
-		return fmt.Errorf("failed to read random bytes for the keystore password: %w", err)
-	}
-
-	password := base64.URLEncoding.EncodeToString(entropy[:])
-
-	keystore, err := erc8519.New(accountSeed, password, pubkey, path)
-	if err != nil {
-		return err
-	}
-
-	data, err := json.Marshal(keystore)
-	if err != nil {
-		return fmt.Errorf("failed to encode the keystore: %w", err)
-	}
-
-	if err := os.MkdirAll(keyDir, os.ModePerm); err != nil {
-		return err
-	}
-
-	// The password first: a keystore never exists without it.
-	secretPath := filepath.Join(outDir, secretsDirName, pubHex)
-	if err := os.WriteFile(secretPath, []byte(password), 0o600); err != nil {
-		return err
-	}
-
-	return os.WriteFile(keyPath, data, 0o644)
+	return nil
 }

@@ -91,7 +91,7 @@ func (r vrfStageRun) files(t *testing.T) (keys, states []byte) {
 func accountKey(t *testing.T, account uint64, slots pq.Range) vrf.Key {
 	t.Helper()
 
-	seeds, err := erc8517.Derive(testSeed(), 1, erc8517.RoleValidator, account)
+	seeds, err := erc8517.Derive(testSeed(), 1, erc8517.RoleValidator, account, 0)
 	require.NoError(t, err)
 	require.NotNil(t, seeds.VRF)
 
@@ -528,6 +528,7 @@ func TestVRFStageCancel(t *testing.T) {
 		after   int64
 	}{
 		{name: "cpu after one key", hashers: func() []vrf.Hasher { return []vrf.Hasher{vrf.NewCPUHasher()} }, after: 1},
+		{name: "cancel during the last key", hashers: func() []vrf.Hasher { return []vrf.Hasher{vrf.NewCPUHasher()} }, after: accounts},
 		{name: "device after three keys", hashers: func() []vrf.Hasher { return []vrf.Hasher{referenceHasher(0)} }, after: 3},
 		{
 			name:    "two devices after one key",

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"github.com/ethpandaops/eth2-val-tools/internal/blskey"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/erc8517"
+	"github.com/ethpandaops/eth2-val-tools/internal/pq/erc8519"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/keygen"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/registration"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/vrf"
@@ -27,9 +29,9 @@ type pqRegistrationOptions struct {
 	passphrase     string
 	blsMnemonic    string
 	chainID        uint64
+	generation     uint64
+	devnetPruning  bool
 	role           string
-	xmssLeaves     string
-	vrfSlots       string
 	keysLoc        string
 	sweepThreshold uint16
 	maxParallel    int
@@ -78,6 +80,8 @@ func newPQRegistrationCmd(log logrus.FieldLogger) *cobra.Command {
 			"ever be registered for one BLS key: its proof of possession is signed at "+
 			"the first leaf of its range, and two proofs for two BLS keys reveal the "+
 			"post-quantum key.")
+	flags.BoolVar(&opts.devnetPruning, "devnet-pruning", false, devnetPruningUsage)
+	flags.Uint64Var(&opts.generation, "generation", 0, generationUsage)
 	flags.Uint64Var(&opts.chainID, "chain-id", 0,
 		"EIP-155 chain ID of the network: the chain level of the ERC-8517 paths, and the "+
 			"chain the proofs of possession are bound to.")
@@ -88,10 +92,10 @@ func newPQRegistrationCmd(log logrus.FieldLogger) *cobra.Command {
 		"Path of the output of pq-keys (its --out-loc) for these accounts. The keys are "+
 			"loaded from it instead of built again, over the ranges they were built over: "+
 			"the way to register keys over large ranges.")
-	flags.StringVar(&opts.xmssLeaves, xmssLeavesFlag, "",
+	xmssRange.register(cmd,
 		xmssLeavesUsage+" The proof of possession is signed at the first leaf of the "+
 			"range. Not needed with --"+keysLocFlag+".")
-	flags.StringVar(&opts.vrfSlots, vrfSlotsFlag, "",
+	vrfRange.register(cmd,
 		vrfSlotsUsage+" Not needed with --"+keysLocFlag+".")
 	flags.Uint16Var(&opts.sweepThreshold, "sweep-threshold", 0,
 		"Little-endian sweep threshold encoded in validator registration calldata (unused for builders).")
@@ -107,70 +111,40 @@ func newPQRegistrationCmd(log logrus.FieldLogger) *cobra.Command {
 // registrationKeys is where the keys of the requests come from: the files of pq-keys,
 // or, without them, the seeds, from which they are built over the ranges.
 type registrationKeys struct {
-	stored *keygen.Stored // nil: the keys are built
-	leaves pq.Range
-	slots  pq.Range
+	stored             *keygen.Stored // nil: the keys are built
+	leaves             pq.Range
+	slots              pq.Range
+	allowDevnetPruning bool
 }
 
-// ranges takes the ranges of the keys from the flags, and with --keys-loc from the
+// registrationRanges takes the ranges of the keys from the flags, and with --keys-loc from the
 // files, which a flag must not contradict.
-func (o *pqRegistrationOptions) ranges(
+func registrationRanges(
 	cmd *cobra.Command, role erc8517.Role, stored *keygen.Stored,
 ) (leaves, slots pq.Range, err error) {
 	flags := cmd.Flags()
 	withVRF := role == erc8517.RoleValidator
 
-	if stored == nil {
-		if leaves, err = parseRangeFlag(flags, xmssLeavesFlag, o.xmssLeaves); err != nil {
-			return leaves, slots, err
-		}
-
-		if withVRF {
-			if slots, err = parseRangeFlag(flags, vrfSlotsFlag, o.vrfSlots); err != nil {
-				return leaves, slots, err
-			}
-		}
-
-		return leaves, slots, nil
+	var savedLeaves, savedSlots *pq.Range
+	if stored != nil {
+		leaves = stored.Leaves()
+		savedLeaves = &leaves
+	}
+	if leaves, err = xmssRange.resolve(flags, savedLeaves); err != nil || !withVRF {
+		return leaves, slots, err
 	}
 
-	leaves = stored.Leaves()
-
-	if flags.Changed(xmssLeavesFlag) {
-		given, err := parseRangeFlag(flags, xmssLeavesFlag, o.xmssLeaves)
-		if err != nil {
-			return leaves, slots, err
+	if stored != nil {
+		var hasVRF bool
+		slots, hasVRF = stored.VRFSlots()
+		if !hasVRF {
+			return leaves, slots, fmt.Errorf("the keys of --%s have no VRF keys: pq-keys ran with --vrf=false",
+				keysLocFlag)
 		}
-
-		if given != leaves {
-			return leaves, slots, fmt.Errorf("--%s is %s, the keys of --%s are over the leaves %s",
-				xmssLeavesFlag, given, keysLocFlag, leaves)
-		}
+		savedSlots = &slots
 	}
-
-	if !withVRF {
-		return leaves, slots, nil
-	}
-
-	slots, hasVRF := stored.VRFSlots()
-	if !hasVRF {
-		return leaves, slots, fmt.Errorf("the keys of --%s have no VRF keys: pq-keys ran with --vrf=false",
-			keysLocFlag)
-	}
-
-	if flags.Changed(vrfSlotsFlag) {
-		given, err := parseRangeFlag(flags, vrfSlotsFlag, o.vrfSlots)
-		if err != nil {
-			return leaves, slots, err
-		}
-
-		if given != slots {
-			return leaves, slots, fmt.Errorf("--%s is %s, the keys of --%s are over the slots %s",
-				vrfSlotsFlag, given, keysLocFlag, slots)
-		}
-	}
-
-	return leaves, slots, nil
+	slots, err = vrfRange.resolve(flags, savedSlots)
+	return leaves, slots, err
 }
 
 func runPQRegistration(
@@ -180,6 +154,9 @@ func runPQRegistration(
 		return xmss.ErrUnsupported
 	}
 
+	if err := erc8517.ValidateGeneration(opts.generation); err != nil {
+		return err
+	}
 	if err := opts.accounts.validate(); err != nil {
 		return err
 	}
@@ -193,7 +170,7 @@ func runPQRegistration(
 		return fmt.Errorf("bad role: %w", err)
 	}
 
-	seed, err := mnemonicSeed("bad mnemonic", opts.mnemonic, opts.passphrase)
+	seed, err := pqMnemonicSeed(opts.mnemonic, opts.passphrase)
 	if err != nil {
 		return err
 	}
@@ -218,7 +195,7 @@ func runPQRegistration(
 	keys := &registrationKeys{}
 
 	if opts.keysLoc != "" {
-		if keys.stored, err = keygen.OpenStored(opts.keysLoc, seed, opts.chainID, role); err != nil {
+		if keys.stored, err = keygen.OpenStored(opts.keysLoc, seed, opts.chainID, role, opts.generation); err != nil {
 			return fmt.Errorf("bad --%s: %w", keysLocFlag, err)
 		}
 
@@ -229,10 +206,21 @@ func runPQRegistration(
 		}()
 	}
 
-	if keys.leaves, keys.slots, err = opts.ranges(cmd, role, keys.stored); err != nil {
+	if keys.leaves, keys.slots, err = registrationRanges(cmd, role, keys.stored); err != nil {
 		return err
 	}
 
+	withVRF := role == erc8517.RoleValidator
+	keys.allowDevnetPruning = devnetPruningEnabled(cmd.Flags(), opts.devnetPruning, keys.leaves, keys.slots, withVRF)
+	if keys.allowDevnetPruning {
+		if _, ok := keys.slots.LogLifetime(); withVRF && !ok {
+			return fmt.Errorf("--%s must cover 0 through 2^b-1 when devnet pruning is enabled", vrfSlotsFlag)
+		}
+	} else if keys.stored != nil && withVRF && keys.leaves.Full() && !keys.slots.Full() && !vrfRange.specified(cmd.Flags()) {
+		// Only independent configuration may select a pruned VRF alongside full XMSS.
+		return fmt.Errorf("specify --%s or --%s explicitly for full XMSS keys with pruned VRF slots",
+			vrfRange.interval, vrfRange.lifetime)
+	}
 	if keys.stored == nil && keys.leaves.Full() {
 		return fmt.Errorf("a key over all leaves takes more than a day to build: build the keys "+
 			"with pq-keys and load them with --%s", keysLocFlag)
@@ -268,7 +256,7 @@ func (o *pqRegistrationOptions) request(
 	ctx context.Context, seed, blsSeed []byte, role erc8517.Role, account uint64,
 	keys *registrationKeys,
 ) (*pqRegistrationOutput, error) {
-	seeds, err := erc8517.Derive(seed, o.chainID, role, account)
+	seeds, err := erc8517.Derive(seed, o.chainID, role, account, o.generation)
 	if err != nil {
 		return nil, err
 	}
@@ -278,20 +266,26 @@ func (o *pqRegistrationOptions) request(
 		return nil, err
 	}
 
-	key, err := keys.secretKey(seeds.XMSS, account)
+	var binding erc8519.Binding
+	if keys.stored != nil {
+		binding, err = keys.stored.RegistrationBinding(account, seeds.Account, o.chainID, role, keys.allowDevnetPruning)
+		if err != nil {
+			return nil, fmt.Errorf("registration keys of account %d: %w", account, err)
+		}
+	}
+	key, err := keys.secretKey(seeds.XMSS, account, binding.Pubkey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get the leanXMSS key of account %d: %w", account, err)
 	}
 	defer key.Close()
-
 	var vrfData []byte
-
-	if seeds.VRF != nil {
-		if vrfData, err = keys.vrfData(ctx, *seeds.VRF, account); err != nil {
+	if binding.VRFRoot != nil {
+		vrfData = binding.VRFRoot[:]
+	} else if seeds.VRF != nil {
+		if vrfData, err = keys.vrfData(ctx, *seeds.VRF); err != nil {
 			return nil, fmt.Errorf("failed to get the VRF key of account %d: %w", account, err)
 		}
 	}
-
 	request, err := registration.New(o.chainID, blsKey.Pubkey, key, vrfData, o.sweepThreshold)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build the registration of account %d: %w", account, err)
@@ -320,14 +314,11 @@ func (o *pqRegistrationOptions) request(
 // secretKey returns the leanXMSS key of an account that signs its proof of possession:
 // loaded from its tree cache, which leanVM checks against the seed and the public key,
 // or built from the seed.
-func (k *registrationKeys) secretKey(xmssSeed [32]byte, account uint64) (*xmss.SecretKey, error) {
+func (k *registrationKeys) secretKey(
+	xmssSeed [32]byte, account uint64, pubkey [xmss.PublicKeySize]byte,
+) (*xmss.SecretKey, error) {
 	if k.stored == nil {
 		return xmss.NewSecretKey(xmssSeed, k.leaves)
-	}
-
-	pubkey, err := k.stored.PublicKey(account)
-	if err != nil {
-		return nil, err
 	}
 
 	cache, err := k.stored.TreeCache(account)
@@ -335,21 +326,15 @@ func (k *registrationKeys) secretKey(xmssSeed [32]byte, account uint64) (*xmss.S
 		return nil, err
 	}
 
+	if len(cache) < 8 || binary.LittleEndian.Uint32(cache[:4]) != k.leaves.First ||
+		binary.LittleEndian.Uint32(cache[4:8]) != k.leaves.Last {
+		return nil, errors.New("leanXMSS cache range does not match the key parameters")
+	}
 	return xmss.LoadSecretKey(xmssSeed, pubkey, cache)
 }
 
-// vrfData returns the VRF data of a validator: the root of its VRF key, read from the
-// files or hashed on the CPU.
-func (k *registrationKeys) vrfData(ctx context.Context, vrfSeed [32]byte, account uint64) ([]byte, error) {
-	if k.stored != nil {
-		root, err := k.stored.VRFRoot(account)
-		if err != nil {
-			return nil, err
-		}
-
-		return root[:], nil
-	}
-
+// vrfData computes the registration root when generating a validator key from its seed.
+func (k *registrationKeys) vrfData(ctx context.Context, vrfSeed [32]byte) ([]byte, error) {
 	key, err := vrf.ComputeKey(ctx, vrfSeed, k.slots)
 	if err != nil {
 		return nil, err

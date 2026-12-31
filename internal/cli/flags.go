@@ -9,6 +9,7 @@ import (
 	"github.com/ethpandaops/go-eth2-client/spec/bellatrix"
 	"github.com/ethpandaops/go-eth2-client/spec/phase0"
 	"github.com/spf13/pflag"
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/ethpandaops/eth2-val-tools/internal/mnemonic"
 )
@@ -25,6 +26,11 @@ const (
 	asJSONListUsage  = "If the json datas should be wrapped with brackets and separated " +
 		"with commas, like a json list."
 )
+
+const devnetPruningUsage = "Enable ERC-8519 pruned keystores on a development network. Each tree must cover 0 through 2^b-1. " +
+	"An explicit log lifetime below 32 enables pruning unless --devnet-pruning=false."
+
+const generationUsage = "ERC-8517 key generation (0 through 2147483647). Use the original generation to restore keys."
 
 const hexPrefix = "0x"
 
@@ -69,6 +75,10 @@ func validateMaxParallel(maxParallel int) error {
 	}
 
 	return nil
+}
+
+func pqMnemonicSeed(words, passphrase string) ([]byte, error) {
+	return mnemonicSeed("bad mnemonic", norm.NFKD.String(words), norm.NFKD.String(passphrase))
 }
 
 // mnemonicSeed returns the BIP-39 seed of a mnemonic flag. what describes the flag in

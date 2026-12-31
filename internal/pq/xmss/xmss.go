@@ -2,7 +2,7 @@
 // signs with the keys.
 //
 // A key is built over a range of leaf indices. The key of the full range, all 2^32
-// leaves, is the one of the specification and takes hours to build. A key pruned to a
+// leaves, has the default ERC-8519 lifetime and takes hours to build. A key pruned to a
 // smaller range is built in a time proportional to the range, signs at the leaves of the
 // range only, and has another public key than the full key and than the key of any other
 // range.

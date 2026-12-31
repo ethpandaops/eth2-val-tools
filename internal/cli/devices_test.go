@@ -232,10 +232,10 @@ func TestSelftestKey(t *testing.T) {
 	assert.Len(t, test.key.Cache, vrf.CacheSize(selftestSlots))
 	assert.NotEqual(t, xmss.Key{}.PublicKey, test.xmss.PublicKey)
 
-	// The leanXMSS key has nodes a device hashes and one the range cuts.
+	// The four whole cache nodes of the leanXMSS key are hashed on the device.
 	_, whole := xmss.WholeNodes(selftestLeaves)
 	_, all := xmss.CacheNodes(selftestLeaves)
-	assert.Equal(t, 3, whole)
+	assert.Equal(t, 4, whole)
 	assert.Equal(t, 4, all)
 
 	// The cached layer of the key is above the subtrees every backend defaults to, so

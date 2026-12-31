@@ -182,7 +182,7 @@ func TestReferenceWorkerConcurrent(t *testing.T) {
 // key, node by node.
 func TestReferenceWorkerXMSS(t *testing.T) {
 	ctx := t.Context()
-	leaves := pq.Range{First: 1000, Last: 5000}
+	leaves := pq.Range{Last: 4095}
 
 	tree, err := xmss.NewTree(testSeed(t), leaves)
 	require.NoError(t, err)

@@ -120,7 +120,7 @@ func TestNew(t *testing.T) {
 		seed = [32]byte{4, 5, 6}
 	)
 
-	leaves := pq.Range{First: 0x0102, Last: 0x0111}
+	leaves := pq.Range{Last: 15}
 
 	key, err := xmss.NewSecretKey(seed, leaves)
 	require.NoError(t, err)

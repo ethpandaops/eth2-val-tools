@@ -17,21 +17,12 @@ const Supported = true
 // build runs on one thread and cannot be stopped: it takes about 20 microseconds per
 // leaf, which is about a day for the full range.
 func secretKey(seed [32]byte, leaves pq.Range) (*leanpq.XmssSecretKey, error) {
-	if err := leaves.Validate(); err != nil {
+	b, err := leaves.XMSSLogLifetime()
+	if err != nil {
 		return nil, err
 	}
 
-	var (
-		key *leanpq.XmssSecretKey
-		err error
-	)
-
-	if leaves.Full() {
-		key, err = leanpq.XmssSecretKeyFromSeed(seed)
-	} else {
-		key, err = leanpq.XmssSecretKeyFromSeedPruned(seed, leaves.First, leaves.Last)
-	}
-
+	key, err := leanpq.XmssSecretKeyFromSeedPruned(seed, uint32(b))
 	if err != nil {
 		return nil, fmt.Errorf("create leanXMSS key over leaves %s: %w", leaves, err)
 	}

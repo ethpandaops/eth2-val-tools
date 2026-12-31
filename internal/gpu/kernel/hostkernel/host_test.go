@@ -245,7 +245,7 @@ func TestXMSS(t *testing.T) {
 		{"first node", pq.FullRange, 0, 1},
 		{"three nodes", pq.FullRange, 0x2a5c37, 3},
 		{"last nodes of the tree", pq.FullRange, 1<<22 - 2, 2},
-		{"pruned key", pq.Range{First: 5000, Last: 20000}, 5, 4},
+		{"pruned key", pq.Range{Last: 16383}, 5, 4},
 		{"more nodes than parts", pq.Range{First: 0, Last: 1<<14 - 1}, 0, 16},
 	}
 

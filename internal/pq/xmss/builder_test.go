@@ -106,13 +106,9 @@ func TestDeviceBuilder(t *testing.T) {
 		jobs []run
 	}{
 		{"whole nodes in one job", pq.Range{First: 0, Last: 4095}, 16, []run{{0, 4}}},
-		{"whole nodes in jobs of two", pq.Range{First: 1024, Last: 6143}, 2, []run{{1, 2}, {3, 2}, {5, 1}}},
-		{"the first node is cut", pq.Range{First: 1, Last: 3071}, 16, []run{{1, 2}}},
-		{"the last node is cut", pq.Range{First: 2048, Last: 4100}, 16, []run{{2, 2}}},
-		{"both ends are cut", pq.Range{First: 100, Last: 5000}, 2, []run{{1, 2}, {3, 1}}},
-		{"no whole node", pq.Range{First: 100, Last: 1500}, 16, nil},
+		{"whole nodes in several jobs", pq.Range{Last: 4095}, 3, []run{{0, 3}, {3, 1}}},
+		{"one whole node", pq.Range{Last: 1023}, 16, []run{{0, 1}}},
 		{"a few leaves", pq.Range{First: 0, Last: 15}, 16, nil},
-		{"the end of the tree", pq.Range{First: 1<<32 - 2048, Last: 1<<32 - 1}, 16, []run{{1<<22 - 2, 2}}},
 	}
 
 	for _, test := range tests {
@@ -151,13 +147,13 @@ func TestDeviceBuilderProperties(t *testing.T) {
 	assert.Equal(t, "cuda:1 (Test GPU)", builder.Name())
 	assert.Equal(t, "cpu", NewCPUBuilder().Name())
 
-	tree := vectorTree(t, pq.Range{First: 2048, Last: 4095})
+	tree := vectorTree(t, pq.Range{Last: 4095})
 	emit := func(uint32, []Node) error { return nil }
 
 	for _, b := range []Builder{builder, NewCPUBuilder()} {
-		for _, nodes := range []run{{2, 0}, {1, 1}, {2, 3}, {4, 1}, {2, -1}} {
+		for _, nodes := range []run{{2, 0}, {5, 1}, {2, 3}, {4, 1}, {2, -1}} {
 			err := b.Nodes(t.Context(), tree, nodes.first, nodes.count, emit)
-			require.ErrorContains(t, err, "in the cache of a key over the leaves 2048:4095",
+			require.ErrorContains(t, err, "in the cache of a key over the leaves 0:4095",
 				"%s: %d nodes from %d", b.Name(), nodes.count, nodes.first)
 		}
 	}
@@ -269,7 +265,7 @@ func TestDeviceBuilderRejects(t *testing.T) {
 }
 
 func TestCPUBuilder(t *testing.T) {
-	leaves := pq.Range{First: 5, Last: 15}
+	leaves := pq.Range{Last: 15}
 	tree := vectorTree(t, leaves)
 
 	key, err := BuildKey(t.Context(), NewCPUBuilder(), tree.seed, leaves)

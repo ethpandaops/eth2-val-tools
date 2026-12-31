@@ -23,8 +23,8 @@ import (
 var selftestSlots = pq.Range{First: 0, Last: 1 << 20}
 
 // selftestLeaves is the range of leaves of the leanXMSS key --selftest hashes: four
-// nodes of its cache, of which the last is one the CPU hashes.
-var selftestLeaves = pq.Range{First: 0, Last: 4000}
+// whole nodes of its cache for the GPU to hash.
+var selftestLeaves = pq.Range{First: 0, Last: 4095}
 
 const (
 	// noGPUFound is what the devices command prints when it lists no device.

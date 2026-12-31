@@ -96,6 +96,11 @@ func TestNodes(t *testing.T) {
 			assert.Equal(t, test.wholeFirst, first, "first whole node over %s", test.leaves)
 		}
 
+		if _, ok := test.leaves.LogLifetime(); !ok {
+			_, err := NewTree([32]byte{}, test.leaves)
+			require.ErrorContains(t, err, "must cover 0 through 2^b-1")
+			continue
+		}
 		tree := vectorTree(t, test.leaves)
 		treeFirst, treeCount := tree.CacheNodes()
 		assert.Equal(t, test.cacheFirst, treeFirst)
@@ -105,23 +110,23 @@ func TestNodes(t *testing.T) {
 }
 
 func TestTreeNode(t *testing.T) {
-	leaves := pq.Range{First: 5, Last: 20}
+	leaves := pq.Range{Last: 0}
 	tree := vectorTree(t, leaves)
 
 	t.Run("a node is the hash of its children, a leaf or a surrogate", func(t *testing.T) {
-		// Leaf 4 is outside the range and a surrogate, leaf 5 a one-time key.
-		left, err := tree.Node(0, 4)
+		// Leaf zero is in the key, and its sibling is a surrogate.
+		left, err := tree.Node(0, 0)
 		require.NoError(t, err)
-		assert.Equal(t, tree.surrogate(0, 4), left)
-		assert.NotEqual(t, tree.Leaf(4), left)
+		assert.Equal(t, tree.Leaf(0), left)
 
-		right, err := tree.Node(0, 5)
+		right, err := tree.Node(0, 1)
 		require.NoError(t, err)
-		assert.Equal(t, tree.Leaf(5), right)
+		assert.Equal(t, tree.surrogate(0, 1), right)
+		assert.NotEqual(t, tree.Leaf(1), right)
 
-		parent, err := tree.Node(1, 2)
+		parent, err := tree.Node(1, 0)
 		require.NoError(t, err)
-		assert.Equal(t, tree.parent(1, 2, left, right), parent)
+		assert.Equal(t, tree.parent(1, 0, left, right), parent)
 
 		// Nothing of the range is below node 1 of level 5: leaves 32 to 63.
 		outside, err := tree.Node(5, 1)
@@ -140,9 +145,9 @@ func TestTreeNode(t *testing.T) {
 	})
 
 	t.Run("keys over other ranges share no node", func(t *testing.T) {
-		other := vectorTree(t, pq.Range{First: 5, Last: 21})
+		other := vectorTree(t, pq.Range{Last: 1})
 		assert.NotEqual(t, tree.param, other.param)
-		assert.NotEqual(t, tree.Leaf(7), other.Leaf(7))
+		assert.NotEqual(t, tree.Leaf(0), other.Leaf(0))
 	})
 }
 

@@ -459,6 +459,7 @@ func TestFlagParity(t *testing.T) {
 			"max-parallel": newMaxParallel,
 		},
 		"pq-seeds": {
+			"generation": {"0", generationUsage},
 			"mnemonic":   {"", "Mnemonic to derive the post-quantum seeds from."},
 			"passphrase": {"", "Optional BIP-39 passphrase of the mnemonic."},
 			"chain-id": {

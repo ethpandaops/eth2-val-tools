@@ -76,7 +76,11 @@ func (s *vrfStage) run(ctx context.Context) error {
 		})
 	}
 
-	return g.Wait()
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	// The last hash may have finished after cancellation with no more work to dispatch.
+	return ctx.Err()
 }
 
 // hashAccount makes sure the state of an account is in the state file, hashing the key
@@ -140,7 +144,7 @@ func (s *vrfStage) hashAccount(
 
 // hashKey hashes the key of an account on a hasher.
 func (s *vrfStage) hashKey(ctx context.Context, hasher vrf.Hasher, account uint64) (vrf.Key, error) {
-	accountSeed, err := erc8517.AccountSeed(s.cfg.Seed, s.cfg.ChainID, s.cfg.Role, account)
+	accountSeed, err := erc8517.AccountSeed(s.cfg.Seed, s.cfg.ChainID, s.cfg.Role, account, s.cfg.Generation)
 	if err != nil {
 		return vrf.Key{}, fmt.Errorf("failed to derive the seed of account %d: %w", account, err)
 	}

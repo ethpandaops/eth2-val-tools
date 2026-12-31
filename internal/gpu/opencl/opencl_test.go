@@ -708,8 +708,8 @@ func TestHashXMSS(t *testing.T) {
 		{"first node", pq.FullRange, 0, 1},
 		{"nodes in the middle of the tree", pq.FullRange, 0x2a5c37, 3},
 		{"last nodes of the tree", pq.FullRange, 1<<22 - 2, 2},
-		{"pruned key", pq.Range{First: 5000, Last: 1 << 20}, 5, 4},
-		{"the same buffer again", pq.Range{First: 5000, Last: 1 << 20}, 100, 4},
+		{"pruned key", pq.Range{Last: 1<<20 - 1}, 5, 4},
+		{"the same buffer again", pq.Range{Last: 1<<20 - 1}, 100, 4},
 	}
 
 	forEachDevice(t, func(t *testing.T, dev *device, log logrus.FieldLogger, _ *logtest.Hook) {

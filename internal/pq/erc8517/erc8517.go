@@ -104,15 +104,23 @@ func (n node) child(index uint64) (node, error) {
 	return nodeFromHMAC(n.chainCode[:], data), nil
 }
 
-// AccountPath is the derivation path of an account: m/5326/3600/<chain>/<role>/<account>.
+// ValidateGeneration checks the hardened child index before starting a CLI operation.
+func ValidateGeneration(generation uint64) error {
+	if generation >= hardenedOffset {
+		return fmt.Errorf("generation %d out of range [0, %d)", generation, hardenedOffset)
+	}
+	return nil
+}
+
+// AccountPath is the derivation path of an account: m/5326/3600/<chain>/<role>/<account>/<generation>.
 // Every level is hardened.
-func AccountPath(chainID uint64, role Role, account uint64) string {
-	return fmt.Sprintf("m/%d/%d/%d/%d/%d", purpose, coinType, chainID, uint64(role), account)
+func AccountPath(chainID uint64, role Role, account, generation uint64) string {
+	return fmt.Sprintf("m/%d/%d/%d/%d/%d/%d", purpose, coinType, chainID, uint64(role), account, generation)
 }
 
 // AccountSeed derives the 32-byte seed of an account from a BIP-39 seed. The chain ID must
-// be in [1, 2^31), the account in [0, 2^31), and the role one of the defined roles.
-func AccountSeed(seed []byte, chainID uint64, role Role, account uint64) ([32]byte, error) {
+// be in [1, 2^31), the account and generation in [0, 2^31), and the role one of the defined roles.
+func AccountSeed(seed []byte, chainID uint64, role Role, account, generation uint64) ([32]byte, error) {
 	if chainID < 1 || chainID >= hardenedOffset {
 		return [32]byte{}, fmt.Errorf("chain ID %d out of range [1, %d)", chainID, hardenedOffset)
 	}
@@ -121,12 +129,15 @@ func AccountSeed(seed []byte, chainID uint64, role Role, account uint64) ([32]by
 		return [32]byte{}, fmt.Errorf("unsupported role %d", uint64(role))
 	}
 
+	if err := ValidateGeneration(generation); err != nil {
+		return [32]byte{}, err
+	}
 	n, err := masterNode(seed)
 	if err != nil {
 		return [32]byte{}, err
 	}
 
-	for _, index := range [...]uint64{purpose, coinType, chainID, uint64(role), account} {
+	for _, index := range [...]uint64{purpose, coinType, chainID, uint64(role), account, generation} {
 		n, err = n.child(index)
 		if err != nil {
 			return [32]byte{}, err
@@ -171,10 +182,10 @@ type Seeds struct {
 
 // Derive derives the account seed of an account and the leanXMSS and VRF seeds that follow
 // from it. Only validators get a VRF seed.
-func Derive(seed []byte, chainID uint64, role Role, account uint64) (Seeds, error) {
-	path := AccountPath(chainID, role, account)
+func Derive(seed []byte, chainID uint64, role Role, account, generation uint64) (Seeds, error) {
+	path := AccountPath(chainID, role, account, generation)
 
-	accountSeed, err := AccountSeed(seed, chainID, role, account)
+	accountSeed, err := AccountSeed(seed, chainID, role, account, generation)
 	if err != nil {
 		return Seeds{}, fmt.Errorf("failed to derive account seed for path %q: %w", path, err)
 	}

@@ -2,7 +2,7 @@
 // key is built over.
 //
 // A leanXMSS key is built over a range of leaf indices and a VRF key over a range of
-// slots. The key of the full range, all 2^32 indices, is the one of the specification.
+// slots. The full range of 2^32 indices is the default ERC-8519 lifetime.
 // A key pruned to a smaller range is built in a time proportional to the range, is only
 // usable at the indices of the range, and is another key than the full one and than the
 // key of any other range: its public key or root differs.
@@ -11,6 +11,7 @@ package pq
 import (
 	"fmt"
 	"math"
+	"math/bits"
 	"strconv"
 	"strings"
 )
@@ -88,4 +89,37 @@ func (r Range) String() string {
 	}
 
 	return fmt.Sprintf("%d:%d", r.First, r.Last)
+}
+
+// RangeFromLogLifetime returns the inclusive ERC-8519 interval for b.
+func RangeFromLogLifetime(b uint8) (Range, error) {
+	if b > 32 {
+		return Range{}, fmt.Errorf("log lifetime %d is outside [0, 32]", b)
+	}
+	return Range{Last: uint32((uint64(1) << b) - 1)}, nil
+}
+
+// XMSSLogLifetime returns the pruned-key constructor argument accepted by leanVM.
+func (r Range) XMSSLogLifetime() (uint8, error) {
+	if err := r.Validate(); err != nil {
+		return 0, err
+	}
+	b, ok := r.LogLifetime()
+	if !ok {
+		return 0, fmt.Errorf("leanXMSS range %s must cover 0 through 2^b-1 (b from 0 through 32)", r)
+	}
+	return b, nil
+}
+
+// LogLifetime reports whether this is the ERC-8519 interval [0, 2^b - 1]
+// and returns b. Use 64-bit arithmetic for the full 2^32-element interval.
+func (r Range) LogLifetime() (uint8, bool) {
+	if r.First != 0 {
+		return 0, false
+	}
+	size := uint64(r.Last) + 1
+	if size&(size-1) != 0 {
+		return 0, false
+	}
+	return uint8(bits.TrailingZeros64(size)), true
 }

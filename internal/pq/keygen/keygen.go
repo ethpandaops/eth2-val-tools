@@ -55,7 +55,7 @@ const (
 
 	// LeanVM is the release of leanVM whose keys the files hold, as the parameters
 	// file names it.
-	LeanVM = "0.25"
+	LeanVM = "0.27"
 	// leanVMUnnamed is the release of the keys of a parameters file that names none.
 	leanVMUnnamed = "0.23"
 )
@@ -64,6 +64,10 @@ const (
 // and the ranges the keys of the other files were built over. A key is only the same key
 // over the same range.
 type Params struct {
+	// Generation is required even at zero to distinguish pre-generation records.
+	Generation *uint64 `json:"generation"`
+	// PrunedKeystores records that registration must load a verified devnet keystore.
+	PrunedKeystores bool `json:"pruned_keystores,omitempty"`
 	// LeanVM is the release of leanVM the keys are those of.
 	LeanVM string `json:"leanvm"`
 	// XMSSLeaves is the range of leaves of the leanXMSS keys, as pq.Range.String.
@@ -78,6 +82,10 @@ type Config struct {
 	Seed []byte
 	// ChainID is the chain level of the ERC-8517 account paths.
 	ChainID uint64
+	// Generation is the final hardened child after the account index.
+	Generation uint64
+	// AllowDevnetPruning enables ERC-8519 keystores with shorter tree lifetimes.
+	AllowDevnetPruning bool
 	// Role is the role level of the ERC-8517 account paths.
 	Role erc8517.Role
 	// AccountMin is the first account, AccountMax the one after the last.
@@ -95,7 +103,8 @@ type Config struct {
 	Keystores bool
 	// XMSSCache asks for the file of leanXMSS tree caches.
 	XMSSCache bool
-	// MaxParallel is the number of leanXMSS keys built at the same time.
+	// MaxParallel is the number of leanXMSS keys built, and of keystores written, at the
+	// same time.
 	MaxParallel int
 }
 
@@ -152,14 +161,14 @@ func New(
 	}, nil
 }
 
-// FileBase is "<fingerprint>-<chain_id>-<role>", fingerprint = hex of the first 8
+// FileBase is "<fingerprint>-<chain_id>-<role>-g<generation>", fingerprint = hex of the first 8
 // bytes of sha256("leanxmss-erc8517-keys" | seed).
-func FileBase(seed []byte, chainID uint64, role erc8517.Role) string {
+func FileBase(seed []byte, chainID uint64, role erc8517.Role, generation uint64) string {
 	h := sha256.New()
 	h.Write([]byte(keyFileDomain))
 	h.Write(seed)
 
-	return fmt.Sprintf("%s-%d-%s", hex.EncodeToString(h.Sum(nil)[:8]), chainID, role)
+	return fmt.Sprintf("%s-%d-%s-g%d", hex.EncodeToString(h.Sum(nil)[:8]), chainID, role, generation)
 }
 
 // withDefaults returns the config with its own copy of the seed.
@@ -179,11 +188,11 @@ func (c Config) validate() error {
 		return fmt.Errorf("invalid max parallel %d: must be positive", c.MaxParallel)
 	}
 
-	if _, err := erc8517.AccountSeed(c.Seed, c.ChainID, c.Role, c.AccountMax-1); err != nil {
+	if _, err := erc8517.AccountSeed(c.Seed, c.ChainID, c.Role, c.AccountMax-1, c.Generation); err != nil {
 		return err
 	}
 
-	if err := c.Leaves.Validate(); err != nil {
+	if _, err := c.Leaves.XMSSLogLifetime(); err != nil {
 		return fmt.Errorf("invalid leanXMSS leaves: %w", err)
 	}
 
@@ -193,6 +202,10 @@ func (c Config) validate() error {
 		}
 	}
 
+	if c.Keystores && !c.CanWriteKeystores() {
+		return errors.New("ERC-8519 keystores require full trees or zero-based power-of-two ranges with devnet pruning enabled " +
+			"(--devnet-pruning or an explicit log lifetime below 32). Validator keystores also require --vrf")
+	}
 	if c.OutDir == "" {
 		return errors.New("no output directory")
 	}
@@ -202,13 +215,27 @@ func (c Config) validate() error {
 
 // params is the content of the parameters file of the config.
 func (c Config) params() Params {
-	p := Params{LeanVM: LeanVM, XMSSLeaves: c.Leaves.String()}
+	p := Params{Generation: &c.Generation, LeanVM: LeanVM, XMSSLeaves: c.Leaves.String()}
 
 	if c.withVRF() {
 		p.VRFSlots = c.VRFSlots.String()
 	}
+	p.PrunedKeystores = c.Keystores && (!c.Leaves.Full() || (c.withVRF() && !c.VRFSlots.Full()))
 
 	return p
+}
+
+// CanWriteKeystores reports whether these ranges produce the keys of ERC-8519.
+func (c Config) CanWriteKeystores() bool {
+	_, xmssOK := c.Leaves.LogLifetime()
+	if !xmssOK || (!c.Leaves.Full() && !c.AllowDevnetPruning) {
+		return false
+	}
+	if c.Role == erc8517.RoleBuilder {
+		return true
+	}
+	_, vrfOK := c.VRFSlots.LogLifetime()
+	return c.withVRF() && vrfOK && (c.VRFSlots.Full() || c.AllowDevnetPruning)
 }
 
 // withVRF reports whether the accounts of the config get a VRF key.
@@ -224,7 +251,7 @@ func (g *generator) Run(ctx context.Context) (res *Result, err error) {
 		return nil, fmt.Errorf("failed to create the secrets directory: %w", err)
 	}
 
-	base := filepath.Join(cfg.OutDir, FileBase(cfg.Seed, cfg.ChainID, cfg.Role))
+	base := filepath.Join(cfg.OutDir, FileBase(cfg.Seed, cfg.ChainID, cfg.Role, cfg.Generation))
 
 	// A file that does not close may not have all its records: that fails the run.
 	closeFile := func(f *recordFile) {
@@ -287,6 +314,15 @@ func (g *generator) Run(ctx context.Context) (res *Result, err error) {
 		return nil, fmt.Errorf("failed to grow the key file: %w", err)
 	}
 
+	if cfg.Keystores {
+		var states *recordFile
+		if treeStage != nil {
+			states = treeStage.states
+		}
+		if err := cfg.exportKeystores(ctx, keys, keyStage.caches, states); err != nil {
+			return nil, err
+		}
+	}
 	return &Result{KeyFile: base + keyFileExt}, nil
 }
 
@@ -311,12 +347,12 @@ func writeParams(base string, params Params) error {
 			}
 		}
 
-		data, err = json.Marshal(params)
-		if err != nil {
-			return fmt.Errorf("failed to encode the parameters: %w", err)
+		if err = publishParams(path, params, false); !errors.Is(err, os.ErrExist) {
+			return err
 		}
-
-		return os.WriteFile(path, append(data, '\n'), 0o644)
+		// Another creator published its ranges first. Verify them before hashing.
+		//nolint:gosec // G304: same output file as above.
+		data, err = os.ReadFile(path)
 	}
 
 	if err != nil {
@@ -333,20 +369,47 @@ func writeParams(base string, params Params) error {
 		return err
 	}
 
-	if existing != params {
+	if err := existing.checkGeneration(*params.Generation); err != nil {
+		return err
+	}
+	if existing.XMSSLeaves != params.XMSSLeaves || existing.VRFSlots != params.VRFSlots {
 		return fmt.Errorf(
 			"%s has leanXMSS leaves %q and VRF slots %q, this run has %q and %q: "+
-				"keys over other ranges are other keys, use another output directory",
+				"use a fresh generation when changing tree ranges",
 			path, existing.XMSSLeaves, existing.VRFSlots, params.XMSSLeaves, params.VRFSlots)
 	}
 
+	if params.PrunedKeystores && !existing.PrunedKeystores {
+		return publishParams(path, params, true)
+	}
+
+	return nil
+}
+
+func publishParams(path string, params Params, replace bool) error {
+	data, err := json.Marshal(params)
+	if err != nil {
+		return fmt.Errorf("failed to encode the parameters: %w", err)
+	}
+	return publishFile(path, append(data, '\n'), 0o644, replace)
+}
+
+func (p Params) checkGeneration(want uint64) error {
+	if p.Generation == nil {
+		return errors.New("key parameters predate ERC-8517 generations; regenerate the keys")
+	}
+	if *p.Generation != want {
+		return fmt.Errorf("stored generation %d differs from requested generation %d", *p.Generation, want)
+	}
 	return nil
 }
 
 // checkLeanVM fails unless the parameters file at path, with params, is of the keys of
 // LeanVM.
 func checkLeanVM(path string, params Params) error {
-	if params.LeanVM == LeanVM {
+	// The public keys and cache format for supported lifetimes are identical in these releases.
+	switch params.LeanVM {
+	case "0.25", "0.26", LeanVM:
 		return nil
 	}
 

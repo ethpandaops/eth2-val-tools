@@ -30,11 +30,11 @@ func TestStored(t *testing.T) {
 	_, err = gen.Run(context.Background())
 	require.NoError(t, err)
 
-	base := filepath.Join(out, testFingerprint+"-1-validator")
+	base := filepath.Join(out, testFingerprint+"-1-validator-g0")
 	keys := readFile(t, base+".bin")
 	caches := readFile(t, base+".xmss")
 
-	stored, err := OpenStored(out, testSeed(), 1, erc8517.RoleValidator)
+	stored, err := OpenStored(out, testSeed(), 1, erc8517.RoleValidator, 0)
 	require.NoError(t, err)
 
 	assert.Equal(t, testLeaves, stored.Leaves())
@@ -59,7 +59,7 @@ func TestStored(t *testing.T) {
 		assert.Equal(t, caches[account*testCacheSize:][:testCacheSize], cache)
 
 		// The cache loads as the key of the account.
-		seeds, err := erc8517.Derive(testSeed(), 1, erc8517.RoleValidator, account)
+		seeds, err := erc8517.Derive(testSeed(), 1, erc8517.RoleValidator, account, 0)
 		require.NoError(t, err)
 		require.NoError(t, xmss.VerifyCache(seeds.XMSS, pubkey, cache))
 	}
@@ -87,7 +87,7 @@ func TestStored(t *testing.T) {
 		_, err = gen.Run(context.Background())
 		require.NoError(t, err)
 
-		stored, err := OpenStored(out, testSeed(), 1, erc8517.RoleBuilder)
+		stored, err := OpenStored(out, testSeed(), 1, erc8517.RoleBuilder, 0)
 		require.NoError(t, err)
 
 		defer stored.Close()
@@ -109,9 +109,9 @@ func TestStored(t *testing.T) {
 
 	t.Run("no keys", func(t *testing.T) {
 		for _, open := range []func() (*Stored, error){
-			func() (*Stored, error) { return OpenStored(t.TempDir(), testSeed(), 1, erc8517.RoleValidator) },
-			func() (*Stored, error) { return OpenStored(out, testSeed(), 2, erc8517.RoleValidator) },
-			func() (*Stored, error) { return OpenStored(out, testSeed()[:32], 1, erc8517.RoleValidator) },
+			func() (*Stored, error) { return OpenStored(t.TempDir(), testSeed(), 1, erc8517.RoleValidator, 0) },
+			func() (*Stored, error) { return OpenStored(out, testSeed(), 2, erc8517.RoleValidator, 0) },
+			func() (*Stored, error) { return OpenStored(out, testSeed()[:32], 1, erc8517.RoleValidator, 0) },
 		} {
 			stored, err := open()
 			require.ErrorIs(t, err, os.ErrNotExist)
@@ -128,18 +128,21 @@ func TestStored(t *testing.T) {
 			want   string
 		}{
 			{"not json", "{", true, "failed to decode "},
-			{"leanVM 0.23", `{"xmss_leaves":"0:15"}`, true, "is of keys of leanVM 0.23, which are not those of leanVM 0.25"},
+			{"leanVM 0.23", `{"xmss_leaves":"0:15"}`, true, "is of keys of leanVM 0.23, which are not those of leanVM 0.27"},
 			{"another leanVM", `{"leanvm":"0.24","xmss_leaves":"0:15"}`, true, "is of keys of leanVM 0.24"},
-			{"no leaves", `{"leanvm":"0.25"}`, true, "bad leanXMSS leaves in "},
-			{"reversed leaves", `{"leanvm":"0.25","xmss_leaves":"2:1"}`, true, "bad leanXMSS leaves in "},
-			{"bad slots", `{"leanvm":"0.25","xmss_leaves":"0:15","vrf_slots":"x"}`, true, "bad VRF slots in "},
-			{"no key file", `{"leanvm":"0.25","xmss_leaves":"0:15"}`, false, "-1-validator.bin: "},
+			{"pre-generation metadata", `{"leanvm":"0.27","xmss_leaves":"0:15"}`, true, "predate ERC-8517 generations"},
+			{"wrong generation", `{"generation":1,"leanvm":"0.27","xmss_leaves":"0:15"}`, true, "stored generation 1 differs"},
+			{"no leaves", `{"generation":0,"leanvm":"0.27"}`, true, "bad leanXMSS leaves in "},
+			{"reversed leaves", `{"generation":0,"leanvm":"0.27","xmss_leaves":"2:1"}`, true, "bad leanXMSS leaves in "},
+			{"unsupported 0.25 leaves", `{"generation":0,"leanvm":"0.25","xmss_leaves":"1:7"}`, true, "must cover 0 through 2^b-1"},
+			{"bad slots", `{"generation":0,"leanvm":"0.27","xmss_leaves":"0:15","vrf_slots":"x"}`, true, "bad VRF slots in "},
+			{"no key file", `{"generation":0,"leanvm":"0.27","xmss_leaves":"0:15"}`, false, "-1-validator-g0.bin: "},
 		}
 
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
 				dir := t.TempDir()
-				base := filepath.Join(dir, testFingerprint+"-1-validator")
+				base := filepath.Join(dir, testFingerprint+"-1-validator-g0")
 
 				require.NoError(t, os.WriteFile(base+".json", []byte(tt.params), 0o644))
 
@@ -147,7 +150,7 @@ func TestStored(t *testing.T) {
 					require.NoError(t, os.WriteFile(base+".bin", nil, 0o644))
 				}
 
-				stored, err := OpenStored(dir, testSeed(), 1, erc8517.RoleValidator)
+				stored, err := OpenStored(dir, testSeed(), 1, erc8517.RoleValidator, 0)
 				require.ErrorContains(t, err, tt.want)
 				assert.Nil(t, stored)
 			})
@@ -156,13 +159,13 @@ func TestStored(t *testing.T) {
 
 	t.Run("ranges", func(t *testing.T) {
 		dir := t.TempDir()
-		base := filepath.Join(dir, testFingerprint+"-1-validator")
+		base := filepath.Join(dir, testFingerprint+"-1-validator-g0")
 
 		require.NoError(t, os.WriteFile(base+".json",
-			[]byte(`{"leanvm":"0.25","xmss_leaves":"full","vrf_slots":"5:9"}`), 0o644))
+			[]byte(`{"generation":0,"leanvm":"0.25","xmss_leaves":"full","vrf_slots":"5:9"}`), 0o644))
 		require.NoError(t, os.WriteFile(base+".bin", nil, 0o644))
 
-		stored, err := OpenStored(dir, testSeed(), 1, erc8517.RoleValidator)
+		stored, err := OpenStored(dir, testSeed(), 1, erc8517.RoleValidator, 0)
 		require.NoError(t, err)
 
 		defer stored.Close()

@@ -3,7 +3,6 @@ package keygen
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -20,7 +19,6 @@ import (
 
 	"github.com/ethpandaops/eth2-val-tools/internal/pq"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/erc8517"
-	"github.com/ethpandaops/eth2-val-tools/internal/pq/erc8519"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/vrf"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq/xmss"
 )
@@ -31,12 +29,12 @@ const (
 	testPassphrase = "TREZOR"
 
 	// The seeds of account 0 of testMnemonic on chain 1, role validator
-	// (m/5326/3600/1/0/0), and its leanXMSS public key over testLeaves.
-	testAccountSeed = "78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1"
-	testXMSSSeed    = "aa81fb7ad2abaadad451a643181480e0c96b3edbfd71a09aea5fe5032072227e"
-	testVRFSeed     = "e5048c4e07939596458c5b78ce63143c8ba44d228254ab5d8e8325349d740b42"
-	testPubkey      = "2800e8e0ff40c6fe75454b44d343a50f126e1d06a7bf79c61f70c4fa58f1ada34499a949a72a7b58"
-	testPath        = "m/5326/3600/1/0/0"
+	// (m/5326/3600/1/0/0/0), and its leanXMSS public key over testLeaves.
+	testAccountSeed = "ee1d40066f53bd0d20a88ab57c1280de92664310e9d761cbbdaeca74a4f423ee"
+	testXMSSSeed    = "ba3b36677abd2e43ea745ce0e5edb213f30ed7d9e57d12af13108bfca66f4143"
+	testVRFSeed     = "e1519a65ee50baa9d450c011348cc35676a172de941b5f38b627e104001ede12"
+	testPubkey      = "02f2e1663d7658465f882c39cfcbbc99e4781b6dfcd8420ac61cc37fb3a140a65885680415a63903"
+	testPath        = "m/5326/3600/1/0/0/0"
 
 	testFingerprint = "7f975911eaca7091"
 
@@ -46,7 +44,7 @@ const (
 	testStateSize = 40 + 8 + 16*40
 
 	// testParams is the parameters file of keys over testLeaves and testSlots.
-	testParams = `{"leanvm":"0.25","xmss_leaves":"0:15","vrf_slots":"0:255"}` + "\n"
+	testParams = `{"generation":0,"leanvm":"0.27","xmss_leaves":"0:15","vrf_slots":"0:255"}` + "\n"
 )
 
 // The ranges the keys of the tests are built over: small ones, built in no time.
@@ -173,41 +171,41 @@ func TestFileBase(t *testing.T) {
 	}{
 		{
 			name: "validators", seed: seed, chainID: 1, role: erc8517.RoleValidator,
-			want: testFingerprint + "-1-validator",
+			want: testFingerprint + "-1-validator-g0",
 		},
 		{
 			name: "builders", seed: seed, chainID: 1, role: erc8517.RoleBuilder,
-			want: testFingerprint + "-1-builder",
+			want: testFingerprint + "-1-builder-g0",
 		},
 		{
 			name: "another chain", seed: seed, chainID: 560048, role: erc8517.RoleValidator,
-			want: testFingerprint + "-560048-validator",
+			want: testFingerprint + "-560048-validator-g0",
 		},
 		{
 			// sha256("leanxmss-erc8517-keys")
 			name: "empty seed", seed: nil, chainID: 1, role: erc8517.RoleValidator,
-			want: "50841e4dfa24bf47-1-validator",
+			want: "50841e4dfa24bf47-1-validator-g0",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, FileBase(tt.seed, tt.chainID, tt.role))
+			assert.Equal(t, tt.want, FileBase(tt.seed, tt.chainID, tt.role, 0))
 		})
 	}
 
 	other := bip39.NewSeed(testMnemonic, "")
-	assert.NotEqual(t, FileBase(seed, 1, erc8517.RoleValidator),
-		FileBase(other, 1, erc8517.RoleValidator))
+	assert.NotEqual(t, FileBase(seed, 1, erc8517.RoleValidator, 0),
+		FileBase(other, 1, erc8517.RoleValidator, 0))
 
 	// The seed is not what the name is made of.
-	assert.NotContains(t, FileBase(seed, 1, erc8517.RoleValidator), hex.EncodeToString(seed[:8]))
+	assert.NotContains(t, FileBase(seed, 1, erc8517.RoleValidator, 0), hex.EncodeToString(seed[:8]))
 }
 
 func validConfig(outDir string) Config {
 	return Config{
 		Seed: testSeed(), ChainID: 1, Role: erc8517.RoleValidator, AccountMin: 0, AccountMax: 2,
-		OutDir: outDir, Leaves: testLeaves, VRF: true, VRFSlots: testSlots, Keystores: true,
+		OutDir: outDir, Leaves: testLeaves, VRF: true, VRFSlots: testSlots, Keystores: false,
 		XMSSCache: true, MaxParallel: 2,
 	}
 }
@@ -313,7 +311,7 @@ func TestConfigValidate(t *testing.T) {
 	}{
 		{name: "test config", change: func(*Config) {}},
 		{name: "one leaf and one slot", change: func(cfg *Config) {
-			cfg.Leaves, cfg.VRFSlots = pq.Range{First: 5, Last: 5}, pq.Range{First: 9, Last: 9}
+			cfg.Leaves, cfg.VRFSlots = pq.Range{}, pq.Range{First: 9, Last: 9}
 		}},
 		{name: "full ranges", change: func(cfg *Config) {
 			cfg.Leaves, cfg.VRFSlots = pq.FullRange, pq.FullRange
@@ -343,17 +341,17 @@ func TestConfigValidate(t *testing.T) {
 
 func TestConfigParams(t *testing.T) {
 	cfg := validConfig("out")
-	assert.Equal(t, Params{LeanVM: LeanVM, XMSSLeaves: "0:15", VRFSlots: "0:255"}, cfg.params())
+	assert.Equal(t, Params{Generation: &cfg.Generation, LeanVM: LeanVM, XMSSLeaves: "0:15", VRFSlots: "0:255"}, cfg.params())
 
 	cfg.Leaves, cfg.VRFSlots = pq.FullRange, pq.FullRange
-	assert.Equal(t, Params{LeanVM: LeanVM, XMSSLeaves: "full", VRFSlots: "full"}, cfg.params())
+	assert.Equal(t, Params{Generation: &cfg.Generation, LeanVM: LeanVM, XMSSLeaves: "full", VRFSlots: "full"}, cfg.params())
 
 	// Accounts without a VRF key have no slots.
 	cfg.VRF = false
-	assert.Equal(t, Params{LeanVM: LeanVM, XMSSLeaves: "full"}, cfg.params())
+	assert.Equal(t, Params{Generation: &cfg.Generation, LeanVM: LeanVM, XMSSLeaves: "full"}, cfg.params())
 
 	cfg.VRF, cfg.Role = true, erc8517.RoleBuilder
-	assert.Equal(t, Params{LeanVM: LeanVM, XMSSLeaves: "full"}, cfg.params())
+	assert.Equal(t, Params{Generation: &cfg.Generation, LeanVM: LeanVM, XMSSLeaves: "full"}, cfg.params())
 }
 
 func TestConfigWithDefaultsCopiesTheSeed(t *testing.T) {
@@ -451,17 +449,12 @@ func TestGenerateKeys(t *testing.T) {
 	res, err := gen.Run(ctx)
 	require.NoError(t, err)
 
-	base := filepath.Join(out, testFingerprint+"-1-validator")
+	base := filepath.Join(out, testFingerprint+"-1-validator-g0")
 	require.Equal(t, &Result{KeyFile: base + ".bin"}, res)
 
 	keys := readFile(t, base+".bin")
 	states := readFile(t, base+".vrf")
 	caches := readFile(t, base+".xmss")
-	pubHex := "0x" + testPubkey
-	keystorePath := filepath.Join(out, "keys", pubHex, "voting-keystore.json")
-	secretPath := filepath.Join(out, "secrets", pubHex)
-	keystoreJSON := readFile(t, keystorePath)
-	password := readFile(t, secretPath)
 
 	t.Run("parameters", func(t *testing.T) {
 		assert.Equal(t, testParams, string(readFile(t, base+".json")))
@@ -495,34 +488,14 @@ func TestGenerateKeys(t *testing.T) {
 			mustHex32(t, testXMSSSeed), [40]byte(keys[:40]), caches[:testCacheSize]))
 	})
 
-	t.Run("keystore", func(t *testing.T) {
-		accountSeed, err := erc8519.Decrypt(keystoreJSON, password, testLeaves)
-		require.NoError(t, err)
-		assert.Equal(t, testAccountSeed, hex.EncodeToString(accountSeed[:]))
-
-		var parsed erc8519.Keystore
-
-		require.NoError(t, json.Unmarshal(keystoreJSON, &parsed))
-		assert.Equal(t, testPath, parsed.Path)
-		assert.Equal(t, testPubkey, parsed.Pubkey)
-
-		// One keystore and one password per account.
-		for _, dir := range []string{"keys", "secrets"} {
-			entries, err := os.ReadDir(filepath.Join(out, dir))
-			require.NoError(t, err)
-			assert.Len(t, entries, 2, dir)
-		}
-
-		assert.FileExists(t, filepath.Join(out, "keys", "0x"+hex.EncodeToString(keys[80:120]),
-			"voting-keystore.json"))
-	})
+	assert.NoDirExists(t, filepath.Join(out, "keys"))
 
 	t.Run("log", func(t *testing.T) {
 		entries := hook.AllEntries()
 		require.NotEmpty(t, entries)
 
 		secrets := []string{
-			hex.EncodeToString(seed), testAccountSeed, testXMSSSeed, testVRFSeed, string(password),
+			hex.EncodeToString(seed), testAccountSeed, testXMSSSeed, testVRFSeed,
 			testMnemonic,
 		}
 
@@ -584,12 +557,6 @@ func TestGenerateKeys(t *testing.T) {
 		assert.Equal(t, keysAfter[200:240], statesAfter[2*testStateSize:2*testStateSize+40])
 		assert.NotEqual(t, make([]byte, 80), keysAfter[160:240])
 
-		// The keystores and the passwords of the first run are kept.
-		assert.Equal(t, keystoreJSON, readFile(t, keystorePath))
-		assert.Equal(t, password, readFile(t, secretPath))
-		assert.FileExists(t, filepath.Join(out, "keys", "0x"+hex.EncodeToString(keysAfter[160:200]),
-			"voting-keystore.json"))
-
 		cachesAfter := readFile(t, base+".xmss")
 		require.Len(t, cachesAfter, 3*testCacheSize)
 		assert.Equal(t, markedCaches, cachesAfter[:2*testCacheSize])
@@ -607,7 +574,7 @@ func TestGenerateKeys(t *testing.T) {
 		before := readFile(t, base+".bin")
 
 		for _, change := range []func(cfg *Config){
-			func(cfg *Config) { cfg.Leaves = pq.Range{First: 0, Last: 16} },
+			func(cfg *Config) { cfg.Leaves = pq.Range{Last: 31} },
 			func(cfg *Config) { cfg.VRFSlots = pq.Range{First: 1, Last: 255} },
 			func(cfg *Config) { cfg.VRF = false },
 		} {
@@ -619,7 +586,7 @@ func TestGenerateKeys(t *testing.T) {
 
 			res, err := gen.Run(ctx)
 			require.ErrorContains(t, err,
-				"keys over other ranges are other keys, use another output directory")
+				"use a fresh generation when changing tree ranges")
 			require.ErrorContains(t, err, `has leanXMSS leaves "0:15" and VRF slots "0:255"`)
 			assert.Nil(t, res)
 		}
@@ -634,7 +601,7 @@ func TestGenerateKeys(t *testing.T) {
 		// their records have other sizes and are not taken for keys.
 		for _, ext := range []string{".bin", ".vrf", ".xmss"} {
 			old := t.TempDir()
-			oldBase := filepath.Join(old, testFingerprint+"-1-validator")
+			oldBase := filepath.Join(old, testFingerprint+"-1-validator-g0")
 
 			require.NoError(t, os.WriteFile(oldBase+ext, make([]byte, 4096), 0o644))
 
@@ -643,7 +610,7 @@ func TestGenerateKeys(t *testing.T) {
 
 			res, err := gen.Run(ctx)
 			require.EqualError(t, err, oldBase+ext+" is there without "+oldBase+".json: its keys "+
-				"are not those of leanVM 0.25, written by an earlier version of this tool, "+
+				"are not those of leanVM 0.27, written by an earlier version of this tool, "+
 				"use another output directory")
 			assert.Nil(t, res)
 
@@ -657,7 +624,7 @@ func TestGenerateKeys(t *testing.T) {
 		// The parameters file of leanVM 0.23 names no release: its keys are not
 		// completed.
 		old := t.TempDir()
-		oldBase := filepath.Join(old, testFingerprint+"-1-validator")
+		oldBase := filepath.Join(old, testFingerprint+"-1-validator-g0")
 		oldParams := `{"xmss_leaves":"0:15","vrf_slots":"0:255"}` + "\n"
 
 		require.NoError(t, os.WriteFile(oldBase+".json", []byte(oldParams), 0o644))
@@ -668,7 +635,7 @@ func TestGenerateKeys(t *testing.T) {
 
 		res, err := gen.Run(ctx)
 		require.EqualError(t, err, oldBase+".json is of keys of leanVM 0.23, which are not those "+
-			"of leanVM 0.25: make the keys again in another output directory")
+			"of leanVM 0.27: make the keys again in another output directory")
 		assert.Nil(t, res)
 
 		assert.Equal(t, oldParams, string(readFile(t, oldBase+".json")))
@@ -695,7 +662,7 @@ func TestGenerateKeys(t *testing.T) {
 		res, err := gen.Run(ctx)
 		require.NoError(t, err)
 
-		builderBase := filepath.Join(out, testFingerprint+"-1-builder")
+		builderBase := filepath.Join(out, testFingerprint+"-1-builder-g0")
 		require.Equal(t, builderBase+".bin", res.KeyFile)
 
 		assert.NoFileExists(t, builderBase+".vrf")
@@ -708,7 +675,7 @@ func TestGenerateKeys(t *testing.T) {
 		assert.NotEqual(t, keys[:40], builderKeys[:40])
 
 		// The parameters of builders have no slots.
-		assert.Equal(t, `{"leanvm":"0.25","xmss_leaves":"0:15"}`+"\n", string(readFile(t, builderBase+".json")))
+		assert.Equal(t, `{"generation":0,"leanvm":"0.27","xmss_leaves":"0:15"}`+"\n", string(readFile(t, builderBase+".json")))
 
 		assert.NoDirExists(t, filepath.Join(out, "keys", "0x"+hex.EncodeToString(builderKeys[:40])))
 		assert.Equal(t, []string{"leanXMSS public key 1/1"}, messages(hook, ""))
@@ -744,7 +711,7 @@ func TestGenerateKeysWithGPU(t *testing.T) {
 			return err
 		}
 
-		require.Equal(t, filepath.Join(cfg.OutDir, testFingerprint+"-1-validator.bin"), res.KeyFile)
+		require.Equal(t, filepath.Join(cfg.OutDir, testFingerprint+"-1-validator-g0.bin"), res.KeyFile)
 
 		return nil
 	}
@@ -752,7 +719,7 @@ func TestGenerateKeysWithGPU(t *testing.T) {
 	files := func(t *testing.T, out string) (keys, states []byte) {
 		t.Helper()
 
-		base := filepath.Join(out, testFingerprint+"-1-validator")
+		base := filepath.Join(out, testFingerprint+"-1-validator-g0")
 
 		return readFile(t, base+".bin"), readFile(t, base+".vrf")
 	}
@@ -779,7 +746,7 @@ func TestGenerateKeysWithGPU(t *testing.T) {
 
 		// No keystores and no tree caches were asked for.
 		assert.NoDirExists(t, filepath.Join(cpuOut, "keys"))
-		assert.NoFileExists(t, filepath.Join(cpuOut, testFingerprint+"-1-validator.xmss"))
+		assert.NoFileExists(t, filepath.Join(cpuOut, testFingerprint+"-1-validator-g0.xmss"))
 	})
 
 	t.Run("two devices", func(t *testing.T) {
@@ -876,4 +843,17 @@ func TestGenerateKeysWithGPU(t *testing.T) {
 		_, states := files(t, out)
 		assert.Empty(t, states)
 	})
+}
+
+func TestKeystoreRanges(t *testing.T) {
+	cfg := validConfig(t.TempDir())
+	cfg.Keystores = true
+	cfg.VRFSlots = pq.FullRange
+	require.ErrorContains(t, cfg.validate(), "ERC-8519 keystores require")
+	cfg.Leaves, cfg.VRFSlots = pq.FullRange, testSlots
+	require.ErrorContains(t, cfg.validate(), "ERC-8519 keystores require")
+	cfg.VRFSlots, cfg.VRF = pq.FullRange, false
+	require.ErrorContains(t, cfg.validate(), "ERC-8519 keystores require")
+	cfg.Role = erc8517.RoleBuilder
+	require.NoError(t, cfg.validate())
 }

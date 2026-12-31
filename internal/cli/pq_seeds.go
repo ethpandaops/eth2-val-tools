@@ -16,6 +16,7 @@ type pqSeedsOptions struct {
 	mnemonic   string
 	passphrase string
 	chainID    uint64
+	generation uint64
 	role       string
 	asJSONList bool
 }
@@ -48,6 +49,7 @@ func newPQSeedsCmd(log logrus.FieldLogger) *cobra.Command {
 		"Mnemonic to derive the post-quantum seeds from.")
 	flags.StringVar(&opts.passphrase, "passphrase", "",
 		"Optional BIP-39 passphrase of the mnemonic.")
+	flags.Uint64Var(&opts.generation, "generation", 0, generationUsage)
 	flags.Uint64Var(&opts.chainID, "chain-id", 0,
 		"EIP-155 chain ID (DEPOSIT_CHAIN_ID) of the network the keys are used on, e.g. 1 "+
 			"for mainnet.")
@@ -63,6 +65,9 @@ func newPQSeedsCmd(log logrus.FieldLogger) *cobra.Command {
 }
 
 func runPQSeeds(cmd *cobra.Command, log logrus.FieldLogger, opts *pqSeedsOptions) error {
+	if err := erc8517.ValidateGeneration(opts.generation); err != nil {
+		return err
+	}
 	if err := opts.accounts.validate(); err != nil {
 		return err
 	}
@@ -72,7 +77,7 @@ func runPQSeeds(cmd *cobra.Command, log logrus.FieldLogger, opts *pqSeedsOptions
 		return fmt.Errorf("bad role: %w", err)
 	}
 
-	seed, err := mnemonicSeed("bad mnemonic", opts.mnemonic, opts.passphrase)
+	seed, err := pqMnemonicSeed(opts.mnemonic, opts.passphrase)
 	if err != nil {
 		return err
 	}
@@ -92,7 +97,7 @@ func runPQSeeds(cmd *cobra.Command, log logrus.FieldLogger, opts *pqSeedsOptions
 			return err
 		}
 
-		seeds, err := erc8517.Derive(seed, opts.chainID, role, account)
+		seeds, err := erc8517.Derive(seed, opts.chainID, role, account, opts.generation)
 		if err != nil {
 			return err
 		}

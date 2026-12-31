@@ -11,8 +11,8 @@
 //	node             SHAKE256_40(left | right)
 //	surrogate        SHAKE256_40("VRF_SURROGATE" | seed | j | h)
 //
-// A key is built over a range of slots. The key of the full range is the one of the
-// specification. In a key pruned to a smaller range, the node at height h and index j
+// A key is built over a range of slots. The full range is the default ERC-8519
+// lifetime. In a key pruned to a smaller range, the node at height h and index j
 // that has no slot of the range below it is a surrogate, so the root depends on the
 // range.
 //
@@ -366,4 +366,17 @@ func (t *tree) key(layer []Value) Key {
 	}
 
 	return Key{Root: level[0], Cache: cache}
+}
+
+// KeystoreCache verifies the native cache and exports its public layer with the
+// ERC-8519 version, level and both authenticated range endpoints.
+func KeystoreCache(cache []byte, root Value, seed [32]byte, slots pq.Range) ([]byte, error) {
+	if _, ok := slots.LogLifetime(); !ok || len(cache) != CacheSize(slots) ||
+		binary.LittleEndian.Uint32(cache[:4]) != 0 || binary.LittleEndian.Uint32(cache[4:8]) != slots.Last {
+		return nil, fmt.Errorf("VRF cache range or length differs from the keystore")
+	}
+	if err := verifyKeystoreCache(cache, root, seed, slots); err != nil {
+		return nil, err
+	}
+	return append([]byte{1, byte(LayerHeight(slots))}, cache...), nil
 }

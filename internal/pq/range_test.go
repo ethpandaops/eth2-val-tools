@@ -73,3 +73,17 @@ func TestRange(t *testing.T) {
 	require.EqualError(t, pq.Range{First: 2, Last: 1}.Validate(),
 		"bad range 2:1: the last index is before the first")
 }
+
+func TestRangeFromLogLifetime(t *testing.T) {
+	for b := uint8(0); b <= 32; b++ {
+		r, err := pq.RangeFromLogLifetime(b)
+		require.NoError(t, err)
+		assert.Zero(t, r.First)
+		assert.Equal(t, uint64(1)<<b, r.Size())
+		log, ok := r.LogLifetime()
+		assert.True(t, ok)
+		assert.Equal(t, b, log)
+	}
+	_, err := pq.RangeFromLogLifetime(33)
+	require.Error(t, err)
+}

@@ -63,7 +63,7 @@ func TestPQSeedsCommandRange(t *testing.T) {
 
 	require.NoError(t, json.Unmarshal([]byte(stdout), &validators))
 	require.Len(t, validators, 1)
-	assert.Equal(t, "m/5326/3600/560048/0/2", validators[0]["path"])
+	assert.Equal(t, "m/5326/3600/560048/0/2/0", validators[0]["path"])
 	assert.Len(t, validators[0], 4)
 
 	for _, field := range []string{"account_seed", "xmss_seed", "vrf_seed"} {
@@ -79,7 +79,7 @@ func TestPQSeedsCommandRange(t *testing.T) {
 
 	require.NoError(t, json.Unmarshal([]byte(stdout), &builders))
 	require.Len(t, builders, 1)
-	assert.Equal(t, "m/5326/3600/560048/1/0", builders[0]["path"])
+	assert.Equal(t, "m/5326/3600/560048/1/0/0", builders[0]["path"])
 	assert.NotContains(t, builders[0], "vrf_seed", "builders have no VRF seed")
 	assert.Len(t, builders[0], 3)
 }
@@ -90,6 +90,11 @@ func TestPQSeedsCommandErrors(t *testing.T) {
 		args   []string
 		stderr string
 	}{
+		{
+			name:   "generation outside hardened range",
+			args:   []string{"--mnemonic", testMnemonic, "--chain-id", "1", "--generation", "2147483648"},
+			stderr: "generation 2147483648 out of range [0, 2147483648)",
+		},
 		{
 			name:   "no chain ID",
 			args:   []string{"--mnemonic", testMnemonic, "--source-max", "2"},
@@ -120,7 +125,7 @@ func TestPQSeedsCommandErrors(t *testing.T) {
 		{
 			name: "chain ID 0",
 			args: []string{"--mnemonic", testMnemonic, "--chain-id", "0", "--source-max", "2"},
-			stderr: `failed to derive account seed for path "m/5326/3600/0/0/0": ` +
+			stderr: `failed to derive account seed for path "m/5326/3600/0/0/0/0": ` +
 				"chain ID 0 out of range [1, 2147483648)",
 		},
 		{
@@ -128,7 +133,7 @@ func TestPQSeedsCommandErrors(t *testing.T) {
 			args: []string{
 				"--mnemonic", testMnemonic, "--chain-id", "2147483648", "--source-max", "2",
 			},
-			stderr: `failed to derive account seed for path "m/5326/3600/2147483648/0/0": ` +
+			stderr: `failed to derive account seed for path "m/5326/3600/2147483648/0/0/0": ` +
 				"chain ID 2147483648 out of range [1, 2147483648)",
 		},
 		{
@@ -137,7 +142,7 @@ func TestPQSeedsCommandErrors(t *testing.T) {
 				"--mnemonic", testMnemonic, "--chain-id", "1",
 				"--source-min", "2147483648", "--source-max", "2147483649",
 			},
-			stderr: `failed to derive account seed for path "m/5326/3600/1/0/2147483648": ` +
+			stderr: `failed to derive account seed for path "m/5326/3600/1/0/2147483648/0": ` +
 				"index 2147483648 out of range [0, 2147483648)",
 		},
 		{
@@ -169,8 +174,8 @@ func TestPQSeedsCommandStopsAtTheLastAccount(t *testing.T) {
 
 	assert.Equal(t, 1, code)
 	assert.Equal(t, 1, strings.Count(stdout, "\n"))
-	assert.Contains(t, stdout, `{"path":"m/5326/3600/560048/0/2147483647",`)
-	assert.Contains(t, stderr, `for path "m/5326/3600/560048/0/2147483648"`)
+	assert.Contains(t, stdout, `{"path":"m/5326/3600/560048/0/2147483647/0",`)
+	assert.Contains(t, stderr, `for path "m/5326/3600/560048/0/2147483648/0"`)
 }
 
 func TestPQSeedsCommandCancelled(t *testing.T) {
@@ -193,4 +198,13 @@ func TestPQSeedsCommandFlags(t *testing.T) {
 	assert.Equal(t, "validator", flags.Lookup("role").DefValue)
 	assert.Equal(t, "0", flags.Lookup("chain-id").DefValue)
 	assert.Nil(t, flags.Lookup("max-parallel"), "seeds are derived one after the other")
+}
+
+func TestPQSeedsNormalizesPassphrase(t *testing.T) {
+	args := pqSeedsArgs("--source-max", "1", "--passphrase")
+	first, stderr, code := runCLI(t.Context(), append(args, "caf\u00e9")...)
+	require.Equal(t, 0, code, stderr)
+	second, stderr, code := runCLI(t.Context(), append(args, "cafe\u0301")...)
+	require.Equal(t, 0, code, stderr)
+	require.Equal(t, first, second)
 }

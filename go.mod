@@ -18,7 +18,8 @@ require (
 	github.com/tyler-smith/go-bip39 v1.1.0
 	golang.org/x/crypto v0.59.0
 	golang.org/x/sync v0.25.0
-	leanvm.org/go v0.25.0
+	golang.org/x/text v0.44.0
+	leanvm.org/go v0.27.1
 )
 
 require (
@@ -33,5 +34,4 @@ require (
 	github.com/pkg/errors v0.9.1 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	golang.org/x/sys v0.50.0 // indirect
-	golang.org/x/text v0.44.0 // indirect
 )

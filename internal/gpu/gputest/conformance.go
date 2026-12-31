@@ -62,7 +62,7 @@ var conformanceXMSSJobs = []struct {
 	{pq.FullRange, 0, 1},
 	{pq.FullRange, 0x2a5c37, 3},
 	{pq.FullRange, 1<<22 - 2, 2},
-	{pq.Range{First: 5000, Last: 1 << 20}, 5, 4},
+	{pq.Range{Last: 1<<20 - 1}, 5, 4},
 }
 
 // RunConformance is the test suite every backend runs against its worker. open is
@@ -118,8 +118,8 @@ func RunConformance(t *testing.T, open func(subtreeHeight int) (gpu.Worker, erro
 	}
 
 	t.Run("xmss key", func(t *testing.T) {
-		// Two whole nodes for the worker between two the range cuts.
-		leaves := pq.Range{First: 1000, Last: 3100}
+		// Two whole cache nodes for the worker.
+		leaves := pq.Range{Last: 2047}
 
 		key, err := xmss.BuildKey(t.Context(), xmss.NewDeviceBuilder(worker), seed, leaves)
 		require.NoError(t, err)

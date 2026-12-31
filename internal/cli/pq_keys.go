@@ -8,7 +8,6 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
-	"github.com/spf13/pflag"
 
 	"github.com/ethpandaops/eth2-val-tools/internal/gpu"
 	"github.com/ethpandaops/eth2-val-tools/internal/pq"
@@ -35,13 +34,13 @@ const pqKeysWarning = `
 const (
 	xmssLeavesFlag  = "xmss-leaves"
 	vrfSlotsFlag    = "vrf-slots"
-	xmssLeavesUsage = "Leaves the leanXMSS keys are built over: first:last, both included, " +
+	xmssLeavesUsage = "Leaves the leanXMSS keys are built over: 0:last (2^b leaves), " +
 		"or full. The public key of an account depends on the range: use the range of the " +
-		"network. full is the key of the specification: minutes per account on a fast GPU, " +
+		"network. full uses the default lifetime: minutes per account on a fast GPU, " +
 		"more than a day per account without one."
 	vrfSlotsUsage = "Slots the VRF keys of validators are built over: first:last, both " +
 		"included, or full. The VRF root of an account depends on the range: use the range " +
-		"of the network. full is the key of the specification and hashes 2^32 slots per " +
+		"of the network. full uses the default lifetime and hashes 2^32 slots per " +
 		"account."
 )
 
@@ -57,11 +56,11 @@ type pqKeysOptions struct {
 	mnemonic         string
 	passphrase       string
 	chainID          uint64
+	generation       uint64
+	devnetPruning    bool
 	role             string
 	outLoc           string
-	xmssLeaves       string
 	vrf              bool
-	vrfSlots         string
 	keystores        bool
 	xmssCache        bool
 	maxParallel      int
@@ -90,6 +89,8 @@ func newPQKeysCmd(log logrus.FieldLogger, registry func() gpu.Registry) *cobra.C
 		"Mnemonic to derive the post-quantum seeds from.")
 	flags.StringVar(&opts.passphrase, "passphrase", "",
 		"Optional BIP-39 passphrase of the mnemonic.")
+	flags.BoolVar(&opts.devnetPruning, "devnet-pruning", false, devnetPruningUsage)
+	flags.Uint64Var(&opts.generation, "generation", 0, generationUsage)
 	flags.Uint64Var(&opts.chainID, "chain-id", 0,
 		"EIP-155 chain ID (DEPOSIT_CHAIN_ID) of the network the keys are used on, e.g. 1 "+
 			"for mainnet.")
@@ -99,20 +100,18 @@ func newPQKeysCmd(log logrus.FieldLogger, registry func() gpu.Registry) *cobra.C
 	flags.StringVar(&opts.outLoc, "out-loc", defaultOutLoc,
 		"Path of the output data: the key files, and the keys and secrets dirs of the "+
 			"keystores. An existing output is completed, not overwritten.")
-	flags.StringVar(&opts.xmssLeaves, xmssLeavesFlag, "", xmssLeavesUsage)
+	xmssRange.register(cmd, xmssLeavesUsage)
 	flags.BoolVar(&opts.vrf, "vrf", true,
 		"Hash the VRF key of every validator, for its VRF root and its VRF cache. "+
-			"Disable to only get public keys and keystores.")
-	flags.StringVar(&opts.vrfSlots, vrfSlotsFlag, "", vrfSlotsUsage)
+			"Disable to generate validator public keys without keystores.")
+	vrfRange.register(cmd, vrfSlotsUsage)
 	flags.BoolVar(&opts.keystores, "keystores", true,
-		"Write an ERC-8519 keystore and its password for every account.")
+		"Write ERC-8519 keystores and passwords. Enabled for full trees and supported development ranges when pruning is enabled.")
 	flags.BoolVar(&opts.xmssCache, "xmss-cache", true,
 		"Write the leanXMSS tree cache of every account, which a validator client loads "+
 			"instead of building the key.")
-	// Not registerMaxParallel: the old tool described the flag of this command in
-	// its own words.
 	flags.IntVar(&opts.maxParallel, "max-parallel", runtime.NumCPU(),
-		"Configure maximum number of worker routines deriving public keys.")
+		"Maximum number of accounts processed concurrently during CPU leanXMSS generation and keystore export.")
 	flags.StringVar(&opts.gpu, "gpu", gpuSelectorAuto,
 		"GPUs to hash the leanXMSS and VRF keys on: auto (all GPUs of the first of metal, cuda and "+
 			"opencl this machine has, else the cpu), off, all, metal, cuda, opencl, or "+
@@ -124,24 +123,9 @@ func newPQKeysCmd(log logrus.FieldLogger, registry func() gpu.Registry) *cobra.C
 	// The flags were just defined, which is all these calls can fail on.
 	_ = flags.MarkHidden("gpu-subtree-height")
 	_ = cmd.MarkFlagRequired("chain-id")
-	_ = cmd.MarkFlagRequired(xmssLeavesFlag)
+	cmd.MarkFlagsOneRequired(xmssRange.interval, xmssRange.lifetime)
 
 	return cmd
-}
-
-// parseRangeFlag parses the value of a range flag, which has no default: a key over
-// another range is another key, so the range is always the caller's choice.
-func parseRangeFlag(flags *pflag.FlagSet, name, value string) (pq.Range, error) {
-	if !flags.Changed(name) {
-		return pq.Range{}, fmt.Errorf("--%s is not set", name)
-	}
-
-	r, err := pq.ParseRange(value)
-	if err != nil {
-		return pq.Range{}, fmt.Errorf("bad --%s: %w", name, err)
-	}
-
-	return r, nil
 }
 
 func runPQKeys(
@@ -156,6 +140,9 @@ func runPQKeys(
 		return err
 	}
 
+	if err := erc8517.ValidateGeneration(opts.generation); err != nil {
+		return err
+	}
 	if err := opts.accounts.validate(); err != nil {
 		return err
 	}
@@ -164,7 +151,7 @@ func runPQKeys(
 		return err
 	}
 
-	leaves, err := parseRangeFlag(cmd.Flags(), xmssLeavesFlag, opts.xmssLeaves)
+	leaves, err := xmssRange.resolve(cmd.Flags(), nil)
 	if err != nil {
 		return err
 	}
@@ -175,35 +162,38 @@ func runPQKeys(
 	var slots pq.Range
 
 	if withVRF {
-		if !cmd.Flags().Changed(vrfSlotsFlag) {
-			return fmt.Errorf(
-				"--%s is not set: validators have a VRF key, give its slots or pass --vrf=false",
-				vrfSlotsFlag)
+		if !vrfRange.specified(cmd.Flags()) {
+			return fmt.Errorf("validators need --%s or --%s unless --vrf=false", vrfRange.interval, vrfRange.lifetime)
 		}
-
-		if slots, err = parseRangeFlag(cmd.Flags(), vrfSlotsFlag, opts.vrfSlots); err != nil {
+		if slots, err = vrfRange.resolve(cmd.Flags(), nil); err != nil {
 			return err
 		}
 	}
 
-	seed, err := mnemonicSeed("bad mnemonic", opts.mnemonic, opts.passphrase)
+	seed, err := pqMnemonicSeed(opts.mnemonic, opts.passphrase)
 	if err != nil {
 		return err
 	}
 
 	cfg := keygen.Config{
-		Seed:        seed,
-		ChainID:     opts.chainID,
-		Role:        role,
-		AccountMin:  opts.accounts.min,
-		AccountMax:  opts.accounts.max,
-		OutDir:      opts.outLoc,
-		Leaves:      leaves,
-		VRF:         opts.vrf,
-		VRFSlots:    slots,
-		Keystores:   opts.keystores,
-		XMSSCache:   opts.xmssCache,
-		MaxParallel: opts.maxParallel,
+		Seed:               seed,
+		ChainID:            opts.chainID,
+		Generation:         opts.generation,
+		AllowDevnetPruning: devnetPruningEnabled(cmd.Flags(), opts.devnetPruning, leaves, slots, withVRF),
+		Role:               role,
+		AccountMin:         opts.accounts.min,
+		AccountMax:         opts.accounts.max,
+		OutDir:             opts.outLoc,
+		Leaves:             leaves,
+		VRF:                opts.vrf,
+		VRFSlots:           slots,
+		Keystores:          opts.keystores,
+		XMSSCache:          opts.xmssCache,
+		MaxParallel:        opts.maxParallel,
+	}
+
+	if !cfg.AllowDevnetPruning && !cmd.Flags().Changed("keystores") && !cfg.CanWriteKeystores() {
+		cfg.Keystores = false
 	}
 
 	// New does nothing but validate: this reports a flag the generator rejects, or a
@@ -291,6 +281,9 @@ func runPQKeys(
 		return fmt.Errorf("failed to generate post-quantum keys: %w", err)
 	}
 
+	if !cmd.Flags().Changed("keystores") && !cfg.Keystores {
+		log.Info("Writing native records only for this tree configuration")
+	}
 	if _, err := fmt.Fprintln(cmd.OutOrStdout(), result.KeyFile); err != nil {
 		return fmt.Errorf("failed to write output: %w", err)
 	}

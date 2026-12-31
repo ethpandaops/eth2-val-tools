@@ -51,7 +51,7 @@ func TestPublicKey(t *testing.T) {
 	assert.Equal(t, pubkey, again, "the public key is deterministic")
 
 	// A key over another range is another key: both halves of the public key differ.
-	for _, leaves := range []pq.Range{{First: 0, Last: 16}, {First: 1, Last: 15}, {First: 0, Last: 0}} {
+	for _, leaves := range []pq.Range{{Last: 31}, {Last: 7}, {First: 0, Last: 0}} {
 		other, err := PublicKey(seed, leaves)
 		require.NoError(t, err)
 		assert.NotEqual(t, pubkey[:20], other[:20], "public parameter over %s", leaves)
@@ -75,10 +75,9 @@ func TestPublicKeyAndCache(t *testing.T) {
 	ranges := []pq.Range{
 		testLeaves,
 		{First: 0, Last: 0},
-		{First: 1000, Last: 1100},
+		{Last: 1023},
 		{First: 0, Last: 4095},
-		{First: 5000, Last: 9000},
-		{First: math.MaxUint32 - 2000, Last: math.MaxUint32},
+		{Last: 8191},
 	}
 
 	for _, leaves := range ranges {
@@ -113,7 +112,7 @@ func TestPublicKeyAndCache(t *testing.T) {
 
 func TestVerifyCache(t *testing.T) {
 	seed := hex32(t, testSeed)
-	leaves := pq.Range{First: 100, Last: 5000}
+	leaves := pq.Range{Last: 4095}
 
 	pubkey, cache, err := PublicKeyAndCache(seed, leaves)
 	require.NoError(t, err)
@@ -172,7 +171,7 @@ func TestVerifyCache(t *testing.T) {
 
 func TestSecretKey(t *testing.T) {
 	seed := hex32(t, testSeed)
-	leaves := pq.Range{First: 2, Last: 1100}
+	leaves := pq.Range{Last: 2047}
 	message := [MessageSize]byte{0x42, 1, 2, 3}
 
 	key, err := NewSecretKey(seed, leaves)
@@ -197,7 +196,7 @@ func TestSecretKey(t *testing.T) {
 
 	assert.Equal(t, leaves, loaded.Leaves())
 
-	for _, leaf := range []uint32{2, 1023, 1024, 1100} {
+	for _, leaf := range []uint32{0, 1023, 1024, 2047} {
 		signature, err := key.Sign(message, leaf)
 		require.NoError(t, err)
 		require.NoError(t, Verify(pubkey, message, signature), "leaf %d", leaf)
@@ -215,9 +214,9 @@ func TestSecretKey(t *testing.T) {
 		require.Error(t, Verify(otherKey, message, signature))
 	}
 
-	for _, leaf := range []uint32{0, 1, 1101, math.MaxUint32} {
+	for _, leaf := range []uint32{2048, math.MaxUint32} {
 		_, err := key.Sign(message, leaf)
-		require.EqualError(t, err, fmt.Sprintf("leaf %d is not in the leaves 2:1100 of the key", leaf))
+		require.EqualError(t, err, fmt.Sprintf("leaf %d is not in the leaves 0:2047 of the key", leaf))
 	}
 
 	_, err = NewSecretKey(seed, pq.Range{First: 2, Last: 1})
